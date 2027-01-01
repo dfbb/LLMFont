@@ -1,6 +1,6 @@
-3rd/
-models/
-tests/
+/3rd/
+/models/
+/tests/
 target/
 target-*/
 .llmfont-work/
