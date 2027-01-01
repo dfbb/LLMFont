@@ -327,21 +327,7 @@ cargo test --release --workspace --features llmfont-cli/fontdiffuser --offline
 
 ---
 
-## 六、项目文档与设计记录
-
-- 领域术语表：[GLOSSARY.md](GLOSSARY.md)
-- 技术规格书：[docs/spec/llmfont-spec.md](docs/spec/llmfont-spec.md)
-- 开发实施计划：[docs/plan/llmfont-plan.md](docs/plan/llmfont-plan.md)
-- 架构决策记录（ADR）：
-  - [ADR-0001：Rust 原生 MLX 与唯一 Codex 例外](docs/adr/0001-rust-native-mlx-and-sole-codex-exception.md)
-  - [ADR-0002：主生成器选型、分阶段 512/1024 扩展与双路径矢量化](docs/adr/0002-dual-engine-vectorization-and-staged-fvf-extension.md)
-  - [ADR-0003：直接绑定 mlx-c 与纯 Rust PathOps](docs/adr/0003-mlx-c-ffi-and-pure-rust-pathops.md)
-  - [ADR-0004：稀疏 Astra 调用策略](docs/adr/0004-sparse-astra-usage-for-validation-and-hard-glyphs.md)
-  - [ADR-0005：1000 UPM 统一字形、GlyphWiki 变体优先级与 Noto 回退](docs/adr/0005-canonical-glyph-1000-upm-and-glyphwiki-variant-priority.md)
-
----
-
-## 七、许可证
+## 六、许可证
 
 - 本项目源代码遵循 **MIT License**，详见 [LICENSE](LICENSE)。
 - 外部引用的预训练权重与字体资产分别遵循其原始许可证（`FlowVecFont-REF/XL`：MIT；`Noto Fonts`：SIL OFL-1.1；`GlyphWiki`：GlyphWiki License；可选 `FontDiffuser`：仅限非商用学术研究，默认构建不包含）。
