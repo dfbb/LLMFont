@@ -1,0 +1,278 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use llmfont_core::{CanonicalGlyph, KangxiSvgIndex};
+use llmfont_gen::{
+    build_kangxi_training_split, load_kangxi_excluded_codepoints,
+    load_vae_training_checkpoint_for_resume, partition_promotion_gate_glyphs, promote_extended_vae,
+    run_promotion_gate_live, save_vae_training_checkpoint_with_cursor, train_vae_step,
+    CodecConfig, FlowConfig, FlowModel, FvfVae, FvfVaeConfig, PromotionGateReport,
+    PromotionGateThresholds, SamplingConfig, VaeTrainConfig, CHECKPOINT_POINTER_FILE,
+    PROMOTION_CANDIDATE,
+};
+use llmfont_mlx::{AdamW, MemoryPressureController, SafetensorsAsset};
+use llmfont_pathops::CleanupConfig;
+use serde::{Deserialize, Serialize};
+
+use crate::benchmark::{assert_no_leakage, StyleSplit};
+use crate::cli::FinetuneVaeArgs;
+use crate::error::{CliError, CliResult};
+use crate::lock::WorkspaceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinetuneVaeReport {
+    pub target_max_len: usize,
+    pub steps_executed: usize,
+    pub dataset_cursor: usize,
+    pub final_loss: f32,
+    pub checkpoint_dir: String,
+    pub trained_codepoints: Vec<String>,
+    pub gate_report: Option<PromotionGateReport>,
+    pub promoted: bool,
+}
+
+/// Run or resume Stage 2 `FVF-VAE` `512`/`1024` fine-tuning under an exclusive workspace lock,
+/// enforcing real held-out leakage isolation, dataset cursor resumption, and the 3-part
+/// frozen-Flow promotion gate before marking extended weights eligible for production `build`.
+pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> {
+    let train_cfg = match args.target_max_len {
+        512 => VaeTrainConfig {
+            learning_rate: args.learning_rate,
+            batch_size: args.batch_size,
+            seed: args.seed,
+            ..VaeTrainConfig::default_512(&args.dataset_version)
+        },
+        1024 => VaeTrainConfig {
+            learning_rate: args.learning_rate,
+            batch_size: args.batch_size,
+            seed: args.seed,
+            ..VaeTrainConfig::default_1024(&args.dataset_version)
+        },
+        other => {
+            return Err(CliError::Input(format!(
+                "--target-max-len must be 512 or 1024, got {other}"
+            )));
+        }
+    };
+    train_cfg.validate()?;
+
+    let ckpt_asset_path = args.checkpoint.as_deref().ok_or_else(|| {
+        CliError::Input("--checkpoint <model.safetensors> is required for finetune-vae".into())
+    })?;
+    let kangxi_dir = args.kangxi_dir.as_deref().ok_or_else(|| {
+        CliError::Input("--kangxi-dir <path> is required for finetune-vae".into())
+    })?;
+
+    // Hold exclusive workspace lock across the entire training, checkpointing, and promotion span (S-09).
+    let _lock = WorkspaceLock::try_acquire(&args.work_dir)?;
+
+    let out_dir = args
+        .output_dir
+        .clone()
+        .unwrap_or_else(|| args.work_dir.join(format!("vae-ext-{}", args.target_max_len)));
+
+    let base_cfg = FvfVaeConfig::default_256();
+    let ext_cfg = base_cfg.with_max_len(args.target_max_len)?;
+    let adamw_cfg = train_cfg.adamw_config();
+
+    let pointer_path = out_dir.join(CHECKPOINT_POINTER_FILE);
+    let (mut vae, mut optimizer, start_rng_step, mut dataset_cursor) =
+        if args.resume && pointer_path.is_file() {
+            let (v, o, state) = load_vae_training_checkpoint_for_resume(
+                &out_dir,
+                ext_cfg,
+                adamw_cfg,
+                args.seed,
+                &args.dataset_version,
+            )?;
+            (v, o, state.rng_step, state.dataset_cursor)
+        } else {
+            let asset = SafetensorsAsset::open(ckpt_asset_path)?;
+            // P-07: keep the newly extended VAE returned by `extend_max_len`.
+            let v = FvfVae::from_safetensors(&asset, base_cfg)?
+                .extend_max_len(args.target_max_len)?;
+            let o = AdamW::new(adamw_cfg)?;
+            (v, o, 0u64, 0usize)
+        };
+
+    let kangxi = KangxiSvgIndex::from_dataset_root(kangxi_dir)?;
+    let excluded = load_kangxi_excluded_codepoints(kangxi_dir)?;
+    let mut held_out: BTreeSet<char> = args
+        .held_out
+        .as_deref()
+        .map(|s| s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect())
+        .unwrap_or_default();
+
+    // P-36: load shared benchmark splits to exclude ALL held-out eval chars (and alias targets).
+    if let Some(splits_path) = &args.splits_file {
+        let raw = fs::read_to_string(splits_path)?;
+        let splits: Vec<StyleSplit> = serde_json::from_str(&raw)?;
+        for s in splits {
+            for ch in s.eval_chars {
+                held_out.insert(ch);
+                held_out.insert(kangxi.resolve_codepoint(ch));
+            }
+        }
+    }
+
+    let codec_cfg = CodecConfig {
+        max_len: args.target_max_len,
+        ..CodecConfig::default()
+    };
+    let candidate_cps: Vec<char> = args
+        .chars
+        .as_deref()
+        .map(|s| s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect())
+        .unwrap_or_else(|| vec!['一', '十', '口', '日', '中', '木', '水', '永', '田', '明']);
+    let samples = build_kangxi_training_split(
+        &kangxi,
+        &candidate_cps,
+        &excluded,
+        &held_out,
+        &codec_cfg,
+        &CleanupConfig::default(),
+    )?;
+    if samples.is_empty() {
+        return Err(CliError::Input(
+            "no valid kangxi-1716 training samples remained after alias/exclusion filtering".into(),
+        ));
+    }
+
+    let actual_train_cps: Vec<char> = samples.iter().map(|s| s.codepoint).collect();
+    let held_out_vec: Vec<char> = held_out.iter().copied().collect();
+    assert_no_leakage(&[], &held_out_vec, &actual_train_cps, &[], false)?;
+
+    let mut backoff = MemoryPressureController::new(train_cfg.backoff_config())?;
+    let mut final_loss = 0.0f32;
+    let mut rng_step = start_rng_step;
+    for _step in 0..args.steps {
+        let bs = backoff.current_batch_size().min(samples.len());
+        let mut b_types = Vec::with_capacity(bs * args.target_max_len);
+        let mut b_coords = Vec::with_capacity(bs * args.target_max_len * 6);
+        for i in 0..bs {
+            let s = &samples[(dataset_cursor + i) % samples.len()];
+            b_types.extend_from_slice(&s.types);
+            b_coords.extend_from_slice(&s.coords);
+        }
+        let metrics = train_vae_step(
+            &mut vae,
+            &mut optimizer,
+            &b_types,
+            &b_coords,
+            None,
+            &train_cfg,
+            rng_step,
+            &mut backoff,
+        )?;
+        final_loss = metrics.total_loss;
+        rng_step += 1;
+        dataset_cursor = (dataset_cursor + bs) % samples.len();
+    }
+
+    save_vae_training_checkpoint_with_cursor(
+        &out_dir,
+        &vae,
+        &optimizer,
+        args.seed,
+        rng_step,
+        &args.dataset_version,
+        dataset_cursor,
+        PROMOTION_CANDIDATE,
+    )?;
+
+    let mut gate_report = None;
+    let mut promoted = false;
+    if args.run_gate || args.promote {
+        let asset = SafetensorsAsset::open(Path::new(ckpt_asset_path))?;
+        let base_vae = FvfVae::from_safetensors(&asset, base_cfg)?;
+        let flow = FlowModel::from_safetensors(&asset, FlowConfig::default_ref_xl())?;
+
+        // P-08: partition real candidate glyphs by actual encoded token length (<=256 short vs >256 long).
+        let mut all_gate_glyphs: Vec<CanonicalGlyph> = Vec::new();
+        for ch in &candidate_cps {
+            if let Ok(raw) = kangxi.load_svg(*ch) {
+                if let Ok(g) = llmfont_pathops::cleanup_outline(
+                    &raw,
+                    llmfont_core::GlyphProvenance::SampleGlyph {
+                        source_id: format!("gate-{:04X}", *ch as u32),
+                        rank: 0,
+                    },
+                    llmfont_pathops::MetricsPolicy::HanCentered1000,
+                    &CleanupConfig::default(),
+                ) {
+                    all_gate_glyphs.push(g);
+                }
+            }
+        }
+        let partitioned = partition_promotion_gate_glyphs(
+            &all_gate_glyphs,
+            base_cfg.max_len,
+            args.target_max_len,
+        )?;
+        let short_owned: Vec<CanonicalGlyph> = partitioned.short.into_iter().cloned().collect();
+        let long_owned: Vec<CanonicalGlyph> = partitioned.long.into_iter().cloned().collect();
+        if short_owned.len() < 4 || long_owned.is_empty() {
+            return Err(CliError::Input(format!(
+                "promotion gate requires >=4 short (<=256) and >=1 long (257..={}) glyphs (got {} short, {} long)",
+                args.target_max_len,
+                short_owned.len(),
+                long_owned.len()
+            )));
+        }
+        let style_refs: [llmfont_gen::SelectedStyleReference; 4] = std::array::from_fn(|i| {
+            llmfont_gen::SelectedStyleReference {
+                codepoint: short_owned[i].codepoint(),
+                glyph: short_owned[i].clone(),
+                score: 1.0,
+                rank: i,
+            }
+        });
+        let content_refs = llmfont_gen::assemble_content_references(
+            short_owned[0].codepoint(),
+            &llmfont_gen::ContentRefProviders {
+                noto_serif_sc: None,
+                noto_sans_sc: None,
+                kangxi: Some(&kangxi),
+                kangxi_excluded: Some(&excluded),
+                kage_index: None,
+                kage_standard: llmfont_kage::GlyphStandard::Gb,
+                kage_style: llmfont_kage::KageStyle::Mincho,
+                kage_limits: llmfont_kage::ExpansionLimits::default(),
+            },
+        )?;
+        let rep = run_promotion_gate_live(
+            &base_vae,
+            &vae,
+            &flow,
+            &short_owned,
+            &long_owned,
+            &style_refs,
+            &content_refs,
+            &SamplingConfig {
+                seed: args.seed,
+                ..SamplingConfig::default()
+            },
+            &PromotionGateThresholds::default(),
+        )?;
+        if args.promote {
+            promote_extended_vae(&out_dir, ext_cfg, adamw_cfg, &rep)?;
+            promoted = true;
+        }
+        gate_report = Some(rep);
+    }
+
+    Ok(FinetuneVaeReport {
+        target_max_len: args.target_max_len,
+        steps_executed: args.steps,
+        dataset_cursor,
+        final_loss,
+        checkpoint_dir: out_dir.to_string_lossy().into_owned(),
+        trained_codepoints: actual_train_cps
+            .into_iter()
+            .map(|c| format!("U+{:04X}", c as u32))
+            .collect(),
+        gate_report,
+        promoted,
+    })
+}

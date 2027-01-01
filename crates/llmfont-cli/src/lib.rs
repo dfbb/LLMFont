@@ -1,0 +1,55 @@
+pub mod assets;
+pub mod astra;
+pub mod benchmark;
+pub mod build;
+pub mod cache;
+pub mod cli;
+pub mod commands;
+pub mod coretext_smoke;
+pub mod error;
+pub mod finetune;
+pub mod lock;
+pub mod store;
+
+pub use assets::{
+    prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle,
+    verify_and_load_noto_bundle, verify_offline_preflight, AssetFetcher, ModelPaths,
+    ModelPrepareReport, NotoPinManifest, NotoPinPackage, NotoPrepareReport, ReqwestFetcher,
+    FLOWVECFONT_ASSET_ID, GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID, STARVECTOR_ASSET_ID,
+};
+pub use astra::{
+    build_codex_args, build_codex_prompt, validate_astra_model, CodexAstraAdapter,
+    CodexAstraConfig, DEFAULT_ASTRA_MODEL,
+};
+pub use benchmark::{
+    assert_no_leakage, build_style_split, compute_ssim, discover_five_style_splits, run_benchmark,
+    run_benchmark_suite, run_benchmark_suite_with_vae_train, BenchmarkEvalInput,
+    BenchmarkEvalOutput, BenchmarkEvaluator, BenchmarkSuiteReport, BenchmarkThresholds,
+    CalligraphyStyle, GlyphBenchmarkEntry, Stage1OverflowSummary, StyleBenchmarkReport, StyleSplit,
+};
+pub use build::{
+    run_build, run_build_with_generator, DeliveryReport, FlowVecFontGenerator,
+    MissingGlyphGenerator, QaReviewReport, SampleWarningSummary, EXCLUDED_MODELS,
+};
+#[cfg(feature = "fontdiffuser")]
+pub use build::{vectorize_fontdiffuser_raster96, FontDiffuserGenerator};
+pub use cache::{atomic_write_bytes, sha256_file_streaming, CacheKeyInputs, ContentAddressedCache};
+pub use cli::{
+    BenchmarkArgs, BuildArgs, BuildStage, Cli, Commands, CompileArgs, FinetuneVaeArgs,
+    GlyphStandardArg, PrepareArgs, StatusArgs, StylePairingArg, ValidateArgs, VectorizerChoice,
+};
+#[cfg(feature = "fontdiffuser")]
+pub use cli::GeneratorChoice;
+pub use commands::{
+    format_status_text, run_cli, run_compile, run_prepare, run_status, run_validate,
+    run_validate_with_candidates, CompileSummary, PrepareSummary, ValidationRunReport,
+};
+pub use coretext_smoke::{verify_coretext_smoke, CoreTextSmokeReport};
+pub use error::{CliError, CliResult, ExitCode};
+pub use finetune::{run_finetune_vae, FinetuneVaeReport};
+pub use lock::WorkspaceLock;
+pub use store::{
+    AssetRecord, AstraAuditRecord, AstraAuditStatus, AstraBudgetSnapshot, AstraPurpose,
+    GlyphCheckpoint, GlyphPath, GlyphStage, GlyphTransition, StageCounts, StatusSnapshot,
+    WorkspaceConfig, WorkspaceStore,
+};

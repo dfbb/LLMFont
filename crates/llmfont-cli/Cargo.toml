@@ -1,0 +1,36 @@
+[package]
+name = "llmfont-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "llmfont"
+path = "src/main.rs"
+
+[features]
+default = []
+fontdiffuser = ["llmfont-gen/fontdiffuser"]
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+llmfont-core.workspace = true
+llmfont-gen.workspace = true
+llmfont-img.workspace = true
+llmfont-kage.workspace = true
+llmfont-mlx.workspace = true
+llmfont-pathops.workspace = true
+llmfont-qa.workspace = true
+llmfont-ttf.workspace = true
+llmfont-vec.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

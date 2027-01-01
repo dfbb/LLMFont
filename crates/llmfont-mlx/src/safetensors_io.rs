@@ -1,0 +1,784 @@
+//! Native single-file and multi-shard `.safetensors` loader, atomic writer, and content-hashed cache.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::checkpoint::{CheckpointArchive, TensorMeta};
+use crate::pickle::CheckpointLimits;
+use crate::{Array, DType, MlxError, MlxResult};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn dtype_to_st(dtype: DType) -> MlxResult<&'static str> {
+    match dtype {
+        DType::Bool => Ok("BOOL"),
+        DType::Uint8 => Ok("U8"),
+        DType::Uint16 => Ok("U16"),
+        DType::Uint32 => Ok("U32"),
+        DType::Uint64 => Ok("U64"),
+        DType::Int8 => Ok("I8"),
+        DType::Int16 => Ok("I16"),
+        DType::Int32 => Ok("I32"),
+        DType::Int64 => Ok("I64"),
+        DType::Float16 => Ok("F16"),
+        DType::BFloat16 => Ok("BF16"),
+        DType::Float32 => Ok("F32"),
+        DType::Float64 => Ok("F64"),
+        DType::Complex64 => Err(MlxError::Safetensors(
+            "Complex64 is not supported in safetensors format".into(),
+        )),
+    }
+}
+
+fn dtype_from_st(s: &str) -> MlxResult<DType> {
+    match s {
+        "BOOL" => Ok(DType::Bool),
+        "U8" => Ok(DType::Uint8),
+        "U16" => Ok(DType::Uint16),
+        "U32" => Ok(DType::Uint32),
+        "U64" => Ok(DType::Uint64),
+        "I8" => Ok(DType::Int8),
+        "I16" => Ok(DType::Int16),
+        "I32" => Ok(DType::Int32),
+        "I64" => Ok(DType::Int64),
+        "F16" => Ok(DType::Float16),
+        "BF16" => Ok(DType::BFloat16),
+        "F32" => Ok(DType::Float32),
+        "F64" => Ok(DType::Float64),
+        other => Err(MlxError::Safetensors(format!(
+            "unsupported safetensors dtype: {other:?}"
+        ))),
+    }
+}
+
+fn validate_shard_filename(name: &str) -> MlxResult<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+    {
+        return Err(MlxError::PickleSecurity(format!(
+            "invalid shard filename in safetensors index: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn checked_nbytes(shape: &[usize], dtype: DType, name: &str) -> MlxResult<u64> {
+    let numel = shape.iter().try_fold(1u64, |acc, &d| {
+        acc.checked_mul(d as u64).ok_or_else(|| {
+            MlxError::Safetensors(format!("tensor {name:?} shape overflows u64: {shape:?}"))
+        })
+    })?;
+    numel.checked_mul(dtype.size_bytes() as u64).ok_or_else(|| {
+        MlxError::Safetensors(format!("tensor {name:?} byte length overflows u64"))
+    })
+}
+
+fn read_file_bounded(path: &Path, limit: u64, label: &str) -> MlxResult<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut out = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut out)?;
+    if (out.len() as u64) > limit {
+        return Err(MlxError::Safetensors(format!(
+            "{label} exceeds header limit ({limit} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct ShardTensorLoc {
+    shard_idx: usize,
+    meta: TensorMeta,
+    start: u64,
+    end: u64,
+}
+
+struct MappedShard {
+    mmap: Mmap,
+    data_start: u64,
+    metadata: BTreeMap<String, String>,
+    tensors: BTreeMap<String, ShardTensorLoc>,
+}
+
+fn map_and_validate_shard(
+    path: &Path,
+    shard_idx: usize,
+    limits: &CheckpointLimits,
+) -> MlxResult<MappedShard> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 8 {
+        return Err(MlxError::Safetensors(format!(
+            "safetensors file too short ({file_len} bytes): {}",
+            path.display()
+        )));
+    }
+    // Safety: read-only memory mapping of immutable shard file; bounds validated before every slice.
+    let mmap = unsafe { Mmap::map(&file)? };
+    let header_len = u64::from_le_bytes(
+        mmap[..8]
+            .try_into()
+            .map_err(|_| MlxError::Safetensors("failed reading header length".into()))?,
+    );
+    if header_len > limits.max_safetensors_header_bytes {
+        return Err(MlxError::Safetensors(format!(
+            "safetensors header ({header_len} bytes) exceeds limit ({})",
+            limits.max_safetensors_header_bytes
+        )));
+    }
+    let data_start = 8u64
+        .checked_add(header_len)
+        .ok_or_else(|| MlxError::Safetensors("header offset overflow".into()))?;
+    if data_start > file_len {
+        return Err(MlxError::Safetensors(format!(
+            "safetensors header exceeds file length ({data_start} > {file_len}): {}",
+            path.display()
+        )));
+    }
+    let data_len = file_len - data_start;
+
+    let header_json: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&mmap[8..data_start as usize])
+            .map_err(|e| MlxError::Safetensors(format!("invalid safetensors header JSON: {e}")))?;
+
+    let mut metadata = BTreeMap::new();
+    let mut tensors = BTreeMap::new();
+    let mut intervals = Vec::new();
+
+    for (name, val) in header_json {
+        if name == "__metadata__" {
+            let obj = val.as_object().ok_or_else(|| {
+                MlxError::Safetensors("safetensors __metadata__ must be a JSON object".into())
+            })?;
+            for (mk, mv) in obj {
+                let ms = mv.as_str().ok_or_else(|| {
+                    MlxError::Safetensors(format!(
+                        "safetensors __metadata__[{mk:?}] must be a string"
+                    ))
+                })?;
+                metadata.insert(mk.clone(), ms.to_string());
+            }
+            continue;
+        }
+        let obj = val.as_object().ok_or_else(|| {
+            MlxError::Safetensors(format!("tensor header {name:?} must be JSON object"))
+        })?;
+        let dtype_str = obj
+            .get("dtype")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor {name:?} missing dtype")))?;
+        let dtype = dtype_from_st(dtype_str)?;
+        let shape_arr = obj
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor {name:?} missing shape")))?;
+        let mut shape = Vec::with_capacity(shape_arr.len());
+        for dim_val in shape_arr {
+            let dim_u64 = dim_val.as_u64().ok_or_else(|| {
+                MlxError::Safetensors(format!("tensor {name:?} has invalid shape dim"))
+            })?;
+            let dim = usize::try_from(dim_u64).map_err(|_| {
+                MlxError::Safetensors(format!("tensor {name:?} shape dim overflows usize"))
+            })?;
+            shape.push(dim);
+        }
+        let offsets = obj
+            .get("data_offsets")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                MlxError::Safetensors(format!("tensor {name:?} missing data_offsets"))
+            })?;
+        if offsets.len() != 2 {
+            return Err(MlxError::Safetensors(format!(
+                "tensor {name:?} data_offsets must have length 2"
+            )));
+        }
+        let start = offsets[0]
+            .as_u64()
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor {name:?} invalid start offset")))?;
+        let end = offsets[1]
+            .as_u64()
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor {name:?} invalid end offset")))?;
+        if start > end || end > data_len {
+            return Err(MlxError::Safetensors(format!(
+                "tensor {name:?} offsets [{start}, {end}) out of bounds (data_len={data_len})"
+            )));
+        }
+        let expected = checked_nbytes(&shape, dtype, &name)?;
+        if end - start != expected {
+            return Err(MlxError::Safetensors(format!(
+                "tensor {name:?} byte length mismatch: expected {expected}, got {}",
+                end - start
+            )));
+        }
+        intervals.push((start, end));
+        tensors.insert(
+            name.clone(),
+            ShardTensorLoc {
+                shard_idx,
+                meta: TensorMeta { name, dtype, shape },
+                start,
+                end,
+            },
+        );
+    }
+
+    intervals.sort_unstable();
+    let mut prev_end = 0u64;
+    for (s, e) in intervals {
+        if s < prev_end {
+            return Err(MlxError::Safetensors(format!(
+                "overlapping tensor data_offsets in {}",
+                path.display()
+            )));
+        }
+        prev_end = e;
+    }
+
+    Ok(MappedShard {
+        mmap,
+        data_start,
+        metadata,
+        tensors,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SafetensorsIndex {
+    #[serde(default)]
+    metadata: BTreeMap<String, serde_json::Value>,
+    weight_map: BTreeMap<String, String>,
+}
+
+/// Memory-mapped single-file or multi-shard `.safetensors` asset.
+pub struct SafetensorsAsset {
+    shards: Vec<MappedShard>,
+    tensors: BTreeMap<String, ShardTensorLoc>,
+    metadata: BTreeMap<String, String>,
+}
+
+impl SafetensorsAsset {
+    pub fn open(path: impl AsRef<Path>) -> MlxResult<Self> {
+        Self::open_with_limits(path, &CheckpointLimits::default())
+    }
+
+    pub fn open_with_limits(path: impl AsRef<Path>, limits: &CheckpointLimits) -> MlxResult<Self> {
+        let path = path.as_ref();
+        let resolved = if path.is_dir() {
+            let idx = path.join("model.safetensors.index.json");
+            if idx.exists() {
+                idx
+            } else {
+                path.join("model.safetensors")
+            }
+        } else {
+            path.to_path_buf()
+        };
+
+        if resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".index.json"))
+        {
+            Self::open_sharded(&resolved, limits)
+        } else {
+            let shard = map_and_validate_shard(&resolved, 0, limits)?;
+            let tensors = shard.tensors.clone();
+            let metadata = shard.metadata.clone();
+            Ok(Self {
+                shards: vec![shard],
+                tensors,
+                metadata,
+            })
+        }
+    }
+
+    fn open_sharded(index_path: &Path, limits: &CheckpointLimits) -> MlxResult<Self> {
+        let raw = read_file_bounded(
+            index_path,
+            limits.max_safetensors_header_bytes,
+            "safetensors index JSON",
+        )?;
+        let idx: SafetensorsIndex = serde_json::from_slice(&raw)
+            .map_err(|e| MlxError::Safetensors(format!("invalid index JSON: {e}")))?;
+        if idx.weight_map.is_empty() {
+            return Err(MlxError::Safetensors("weight_map must not be empty".into()));
+        }
+        let base_dir = index_path
+            .parent()
+            .ok_or_else(|| MlxError::Safetensors("index path has no parent directory".into()))?;
+
+        let mut shard_lookup: HashMap<String, usize> = HashMap::new();
+        let mut shards = Vec::new();
+        for shard_name in idx.weight_map.values() {
+            validate_shard_filename(shard_name)?;
+            if !shard_lookup.contains_key(shard_name) {
+                let shard_path = base_dir.join(shard_name);
+                let shard_idx = shards.len();
+                let mapped = map_and_validate_shard(&shard_path, shard_idx, limits)?;
+                shard_lookup.insert(shard_name.clone(), shard_idx);
+                shards.push(mapped);
+            }
+        }
+
+        let mut tensors = BTreeMap::new();
+        for (tensor_name, shard_name) in &idx.weight_map {
+            let s_idx = shard_lookup[shard_name];
+            let loc = shards[s_idx]
+                .tensors
+                .get(tensor_name)
+                .cloned()
+                .ok_or_else(|| {
+                    MlxError::Safetensors(format!(
+                        "tensor {tensor_name:?} listed in weight_map but missing from shard {shard_name:?}"
+                    ))
+                })?;
+            tensors.insert(tensor_name.clone(), loc);
+        }
+
+        let mut metadata = BTreeMap::new();
+        for (k, v) in idx.metadata {
+            if let Some(s) = v.as_str() {
+                metadata.insert(k, s.to_string());
+            } else {
+                metadata.insert(k, v.to_string());
+            }
+        }
+        Ok(Self {
+            shards,
+            tensors,
+            metadata,
+        })
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn tensor_names(&self) -> Vec<&str> {
+        self.tensors.keys().map(String::as_str).collect()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    pub fn tensor_meta(&self, name: &str) -> Option<&TensorMeta> {
+        self.tensors.get(name).map(|loc| &loc.meta)
+    }
+
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+
+    pub fn read_tensor_bytes(&self, name: &str) -> MlxResult<Vec<u8>> {
+        let loc = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor not found: {name:?}")))?;
+        let shard = &self.shards[loc.shard_idx];
+        let s = (shard.data_start + loc.start) as usize;
+        let e = (shard.data_start + loc.end) as usize;
+        Ok(shard.mmap[s..e].to_vec())
+    }
+
+    /// Reads a contiguous byte sub-range within a tensor (useful for large embedding tables).
+    pub fn read_tensor_slice_bytes(
+        &self,
+        name: &str,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> MlxResult<Vec<u8>> {
+        let loc = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor not found: {name:?}")))?;
+        let total = loc.end - loc.start;
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| MlxError::Safetensors("tensor slice offset overflow".into()))?;
+        if end > total {
+            return Err(MlxError::Safetensors(format!(
+                "tensor {name:?} slice [{byte_offset}, {end}) exceeds tensor length {total}"
+            )));
+        }
+        let shard = &self.shards[loc.shard_idx];
+        let s = (shard.data_start + loc.start + byte_offset) as usize;
+        let e = s + (byte_len as usize);
+        Ok(shard.mmap[s..e].to_vec())
+    }
+
+    /// Loads one tensor into an `llmfont_mlx::Array`, passing the mmap slice directly when
+    /// aligned to `dtype.size_bytes()` and copying into an aligned buffer otherwise.
+    pub fn load_array(&self, name: &str) -> MlxResult<Array> {
+        let loc = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor not found: {name:?}")))?;
+        let shard = &self.shards[loc.shard_idx];
+        let s = (shard.data_start + loc.start) as usize;
+        let e = (shard.data_start + loc.end) as usize;
+        let slice = &shard.mmap[s..e];
+        let align = loc.meta.dtype.size_bytes();
+        if (slice.as_ptr() as usize).is_multiple_of(align) {
+            Array::from_raw_bytes(slice, &loc.meta.shape, loc.meta.dtype)
+        } else {
+            let owned = slice.to_vec();
+            Array::from_raw_bytes(&owned, &loc.meta.shape, loc.meta.dtype)
+        }
+    }
+}
+
+/// Borrowed contiguous tensor descriptor for writing `.safetensors` files.
+pub struct SafetensorsTensorWrite<'a> {
+    pub name: &'a str,
+    pub dtype: DType,
+    pub shape: &'a [usize],
+    pub bytes: &'a [u8],
+}
+
+fn temp_sibling_path(target: &Path) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    target.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
+}
+
+pub(crate) fn write_safetensors_streaming<F>(
+    path: &Path,
+    metas: &[TensorMeta],
+    metadata: &BTreeMap<String, String>,
+    mut write_bytes: F,
+) -> MlxResult<u64>
+where
+    F: FnMut(&TensorMeta, &mut BufWriter<File>) -> MlxResult<u64>,
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut header = serde_json::Map::new();
+    if !metadata.is_empty() {
+        let mut meta_obj = serde_json::Map::new();
+        for (k, v) in metadata {
+            meta_obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        header.insert("__metadata__".to_string(), serde_json::Value::Object(meta_obj));
+    }
+
+    let mut cursor = 0u64;
+    for meta in metas {
+        if meta.name == "__metadata__" {
+            return Err(MlxError::Safetensors(
+                "reserved tensor name \"__metadata__\" is not allowed in safetensors output".into(),
+            ));
+        }
+        let nbytes = checked_nbytes(&meta.shape, meta.dtype, &meta.name)?;
+        let end = cursor
+            .checked_add(nbytes)
+            .ok_or_else(|| MlxError::Safetensors("output safetensors offset overflow".into()))?;
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "dtype".to_string(),
+            serde_json::Value::String(dtype_to_st(meta.dtype)?.to_string()),
+        );
+        entry.insert(
+            "shape".to_string(),
+            serde_json::Value::Array(meta.shape.iter().map(|&d| (d as u64).into()).collect()),
+        );
+        entry.insert(
+            "data_offsets".to_string(),
+            serde_json::Value::Array(vec![cursor.into(), end.into()]),
+        );
+        if header.insert(meta.name.clone(), serde_json::Value::Object(entry)).is_some() {
+            return Err(MlxError::Safetensors(format!(
+                "duplicate tensor name in safetensors output: {:?}",
+                meta.name
+            )));
+        }
+        cursor = end;
+    }
+
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))?;
+    let pad = (8 - (header_bytes.len() % 8)) % 8;
+    header_bytes.resize(header_bytes.len() + pad, b' ');
+
+    let tmp_path = temp_sibling_path(path);
+    let write_res = (|| -> MlxResult<u64> {
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
+        writer.write_all(&header_bytes)?;
+        let mut written_data = 0u64;
+        for meta in metas {
+            let expected = checked_nbytes(&meta.shape, meta.dtype, &meta.name)?;
+            let actual = write_bytes(meta, &mut writer)?;
+            if actual != expected {
+                return Err(MlxError::Safetensors(format!(
+                    "tensor {:?} wrote {actual} bytes, expected {expected}",
+                    meta.name
+                )));
+            }
+            written_data += actual;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(8 + (header_bytes.len() as u64) + written_data)
+    })();
+
+    match write_res {
+        Ok(total_len) => {
+            fs::rename(&tmp_path, path)?;
+            Ok(total_len)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// Writes contiguous tensors into a `.safetensors` file with 8-byte header padding via atomic rename.
+pub fn write_safetensors_atomic(
+    path: impl AsRef<Path>,
+    tensors: &[SafetensorsTensorWrite<'_>],
+    metadata: &BTreeMap<String, String>,
+) -> MlxResult<()> {
+    let metas: Vec<TensorMeta> = tensors
+        .iter()
+        .map(|t| TensorMeta {
+            name: t.name.to_string(),
+            dtype: t.dtype,
+            shape: t.shape.to_vec(),
+        })
+        .collect();
+    let by_name: HashMap<&str, &[u8]> = tensors.iter().map(|t| (t.name, t.bytes)).collect();
+    let _ = write_safetensors_streaming(path.as_ref(), &metas, metadata, |meta, writer| {
+        let bytes = by_name[meta.name.as_str()];
+        writer.write_all(bytes)?;
+        Ok(bytes.len() as u64)
+    })?;
+    Ok(())
+}
+
+fn sha256_file_streaming(path: &Path) -> MlxResult<(u64, String)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+/// Computes a full content SHA-256 identity covering single files or sharded `.index.json` + all shards.
+pub fn compute_asset_hash(path: impl AsRef<Path>) -> MlxResult<String> {
+    compute_asset_hash_with_limits(path.as_ref(), &CheckpointLimits::default())
+}
+
+pub(crate) fn compute_asset_hash_with_limits(
+    path: &Path,
+    limits: &CheckpointLimits,
+) -> MlxResult<String> {
+    let resolved = if path.is_dir() {
+        let idx = path.join("model.safetensors.index.json");
+        if idx.exists() {
+            idx
+        } else {
+            path.join("model.safetensors")
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    if resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".index.json"))
+    {
+        let raw = read_file_bounded(
+            &resolved,
+            limits.max_safetensors_header_bytes,
+            "safetensors index JSON",
+        )?;
+        let idx: SafetensorsIndex = serde_json::from_slice(&raw)
+            .map_err(|e| MlxError::Safetensors(format!("invalid index JSON: {e}")))?;
+        let base_dir = resolved
+            .parent()
+            .ok_or_else(|| MlxError::Safetensors("index path has no parent directory".into()))?;
+        let mut shard_names: Vec<String> = idx.weight_map.values().cloned().collect();
+        shard_names.sort();
+        shard_names.dedup();
+        let mut combined = Sha256::new();
+        combined.update(b"llmfont-sharded-safetensors-v1\n");
+        combined.update((raw.len() as u64).to_le_bytes());
+        combined.update(&raw);
+        for name in shard_names {
+            validate_shard_filename(&name)?;
+            let (len, digest) = sha256_file_streaming(&base_dir.join(&name))?;
+            combined.update(name.as_bytes());
+            combined.update(b"\n");
+            combined.update(len.to_le_bytes());
+            combined.update(digest.as_bytes());
+            combined.update(b"\n");
+        }
+        Ok(hex::encode(combined.finalize()))
+    } else {
+        let (len, digest) = sha256_file_streaming(&resolved)?;
+        let mut combined = Sha256::new();
+        combined.update(b"llmfont-single-asset-v1\n");
+        combined.update(len.to_le_bytes());
+        combined.update(digest.as_bytes());
+        Ok(hex::encode(combined.finalize()))
+    }
+}
+
+const CACHE_MANIFEST_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CacheManifest {
+    #[serde(default)]
+    schema_version: u32,
+    source_hash: String,
+    cache_sha256: String,
+    byte_len: u64,
+    tensor_count: usize,
+}
+
+/// Outcome returned by [`SafetensorsCache::ensure_checkpoint_cached`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheResult {
+    pub path: PathBuf,
+    pub cache_key: String,
+    pub cache_hit: bool,
+    pub tensor_count: usize,
+}
+
+/// Content-hashed atomic local `.safetensors` cache for converted `.ckpt` / `.pth` checkpoints.
+#[derive(Debug, Clone)]
+pub struct SafetensorsCache {
+    cache_dir: PathBuf,
+    limits: CheckpointLimits,
+}
+
+impl SafetensorsCache {
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            limits: CheckpointLimits::default(),
+        }
+    }
+
+    pub fn with_limits(mut self, limits: CheckpointLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn ensure_checkpoint_cached(&self, ckpt_path: impl AsRef<Path>) -> MlxResult<CacheResult> {
+        let ckpt_path = ckpt_path.as_ref();
+        fs::create_dir_all(&self.cache_dir)?;
+        let cache_key = compute_asset_hash(ckpt_path)?;
+        let data_path = self.cache_dir.join(format!("{cache_key}.safetensors"));
+        let meta_path = self.cache_dir.join(format!("{cache_key}.meta.json"));
+
+        if data_path.exists() && meta_path.exists() {
+            if let Ok(raw_meta) = fs::read(&meta_path) {
+                if let Ok(manifest) = serde_json::from_slice::<CacheManifest>(&raw_meta) {
+                    if manifest.schema_version == CACHE_MANIFEST_SCHEMA_VERSION
+                        && manifest.source_hash == cache_key
+                    {
+                        if let Ok((len, digest)) = sha256_file_streaming(&data_path) {
+                            if len == manifest.byte_len
+                                && digest == manifest.cache_sha256
+                                && SafetensorsAsset::open_with_limits(&data_path, &self.limits)
+                                    .is_ok()
+                            {
+                                return Ok(CacheResult {
+                                    path: data_path,
+                                    cache_key,
+                                    cache_hit: true,
+                                    tensor_count: manifest.tensor_count,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut arch = CheckpointArchive::open_with_limits(
+            ckpt_path,
+            self.limits,
+            crate::ByteOrderPolicy::ConvertToNative,
+        )?;
+        let tensor_count = arch.tensor_names().len();
+        arch.convert_to_safetensors(&data_path)?;
+        let (byte_len, cache_sha256) = sha256_file_streaming(&data_path)?;
+        let manifest = CacheManifest {
+            schema_version: CACHE_MANIFEST_SCHEMA_VERSION,
+            source_hash: cache_key.clone(),
+            cache_sha256,
+            byte_len,
+            tensor_count,
+        };
+        let meta_tmp = temp_sibling_path(&meta_path);
+        fs::write(&meta_tmp, serde_json::to_vec(&manifest)?)?;
+        fs::rename(&meta_tmp, &meta_path)?;
+
+        Ok(CacheResult {
+            path: data_path,
+            cache_key,
+            cache_hit: false,
+            tensor_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_index_bounded_read_rejects_oversized_index_before_full_alloc() {
+        let dir = std::env::temp_dir().join(format!("llmfont_mlx_s04_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("model.safetensors.index.json");
+        fs::write(&idx, vec![b' '; 128]).unwrap();
+
+        let tiny = CheckpointLimits {
+            max_safetensors_header_bytes: 32,
+            ..CheckpointLimits::default()
+        };
+        assert!(matches!(
+            SafetensorsAsset::open_with_limits(&idx, &tiny),
+            Err(MlxError::Safetensors(_))
+        ));
+        assert!(matches!(
+            compute_asset_hash_with_limits(&idx, &tiny),
+            Err(MlxError::Safetensors(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

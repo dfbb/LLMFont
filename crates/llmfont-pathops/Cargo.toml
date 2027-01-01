@@ -1,0 +1,10 @@
+[package]
+name = "llmfont-pathops"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+kurbo.workspace = true
+llmfont-core.workspace = true
+thiserror.workspace = true

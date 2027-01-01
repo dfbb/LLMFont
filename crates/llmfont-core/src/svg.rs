@@ -1,0 +1,1040 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use kurbo::{Affine, Point as KPoint};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, CoreResult};
+use crate::glyph::{
+    BBox, CubicContour, CubicSegment, FillRule, Point, RawOutline, CANONICAL_ASCENDER,
+    CANONICAL_UPEM,
+};
+
+const SVG_CLOSURE_TOL: f64 = 1e-3;
+const SVG_MAX_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct ViewBox {
+    min_x: f64,
+    min_y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ViewBox {
+    fn map_point(self, p: KPoint) -> CoreResult<Point> {
+        let x = (p.x - self.min_x) * CANONICAL_UPEM / self.width;
+        let y = CANONICAL_ASCENDER - (p.y - self.min_y) * CANONICAL_UPEM / self.height;
+        let out = Point::new(x, y);
+        if !out.is_finite() {
+            return Err(CoreError::SvgParse(
+                "transformed SVG coordinate is non-finite".into(),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+/// Alias-aware local `kangxi-1716` SVG dataset index (`sources/svg/u{cp:05X}.svg` + `font-config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KangxiSvgIndex {
+    svg_dir: PathBuf,
+    aliases: BTreeMap<char, char>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KangxiFontConfig {
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
+}
+
+impl KangxiSvgIndex {
+    /// Load `font-config.json` aliases and point to `<root>/sources/svg`.
+    pub fn from_dataset_root(root: impl AsRef<Path>) -> CoreResult<Self> {
+        let root = root.as_ref();
+        let cfg_path = root.join("font-config.json");
+        let cfg_text = fs::read_to_string(&cfg_path)?;
+        let cfg: KangxiFontConfig = serde_json::from_str(&cfg_text)?;
+        let mut aliases = BTreeMap::new();
+        for (src_hex, dst_hex) in cfg.aliases {
+            let src = parse_hex_char(&src_hex)?;
+            let dst = parse_hex_char(&dst_hex)?;
+            aliases.insert(src, dst);
+        }
+        Ok(Self {
+            svg_dir: root.join("sources").join("svg"),
+            aliases,
+        })
+    }
+
+    pub fn from_parts(svg_dir: impl AsRef<Path>, aliases: BTreeMap<char, char>) -> Self {
+        Self {
+            svg_dir: svg_dir.as_ref().to_path_buf(),
+            aliases,
+        }
+    }
+
+    /// Resolve a codepoint through `font-config.json` aliases with cycle protection.
+    pub fn resolve_codepoint(&self, ch: char) -> char {
+        let mut cur = ch;
+        let mut seen = BTreeSet::new();
+        seen.insert(cur);
+        while let Some(&next) = self.aliases.get(&cur) {
+            if !seen.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    /// Return `<svg_dir>/u{resolved:05X}.svg`.
+    pub fn svg_path(&self, ch: char) -> PathBuf {
+        let resolved = self.resolve_codepoint(ch);
+        self.svg_dir.join(format!("u{:05X}.svg", resolved as u32))
+    }
+
+    /// Read and strictly parse the local SVG for `ch`, tagging `RawOutline.codepoint = Some(ch)`.
+    pub fn load_svg(&self, ch: char) -> CoreResult<RawOutline> {
+        let path = self.svg_path(ch);
+        let text = fs::read_to_string(&path).map_err(|e| {
+            CoreError::SvgLookup(format!(
+                "failed to read SVG for U+{:04X} at {}: {e}",
+                ch as u32,
+                path.display()
+            ))
+        })?;
+        parse_svg(&text, Some(ch))
+    }
+}
+
+fn parse_hex_char(s: &str) -> CoreResult<char> {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .or_else(|| trimmed.strip_prefix("U+"))
+        .or_else(|| trimmed.strip_prefix("u+"))
+        .unwrap_or(trimmed);
+    let cp = u32::from_str_radix(hex, 16)
+        .map_err(|e| CoreError::SvgLookup(format!("invalid alias hex '{s}': {e}")))?;
+    char::from_u32(cp)
+        .ok_or_else(|| CoreError::SvgLookup(format!("alias codepoint out of range: '{s}'")))
+}
+
+/// Strictly parse a closed-path filled SVG subset into a `1000 UPM` Y-up `RawOutline`
+/// using the pinned mapping `x_upm = (x - min_x) * 1000 / width`,
+/// `y_upm = 880 - (y - min_y) * 1000 / height`.
+pub fn parse_svg(svg: &str, codepoint: Option<char>) -> CoreResult<RawOutline> {
+    let mut parser = XmlSubsetParser::new(svg);
+    parser.skip_ws();
+    while parser.starts_with("<?") || parser.starts_with("<!--") {
+        if parser.starts_with("<?") {
+            let content = parser.consume_until("<?", "?>")?;
+            let target = content.split_whitespace().next().unwrap_or("");
+            if target != "xml" {
+                return Err(CoreError::SvgParse(format!(
+                    "unsupported processing instruction: <?{target}>"
+                )));
+            }
+        } else {
+            parser.consume_until("<!--", "-->")?;
+        }
+        parser.skip_ws();
+    }
+    if parser.starts_with("<!") {
+        return Err(CoreError::SvgParse(
+            "DOCTYPE, ENTITY, and CDATA declarations are forbidden".into(),
+        ));
+    }
+
+    let (tag, attrs, self_closing) = parser.parse_open_tag()?;
+    if tag != "svg" {
+        return Err(CoreError::SvgParse(format!(
+            "expected root <svg> element, got <{tag}>"
+        )));
+    }
+    validate_attrs(&tag, &attrs)?;
+    let vb_str = attrs
+        .get("viewBox")
+        .ok_or_else(|| CoreError::SvgParse("missing required viewBox attribute".into()))?;
+    let view_box = parse_view_box(vb_str)?;
+    let root_fill_rule = match attrs.get("fill-rule") {
+        Some(v) => Some(parse_fill_rule(v)?),
+        None => None,
+    };
+    let root_fill = attrs.get("fill").map(String::as_str);
+    if let Some(f) = root_fill {
+        validate_fill_value(f)?;
+    }
+    let root_transform = match attrs.get("transform") {
+        Some(v) => parse_transform(v)?,
+        None => Affine::IDENTITY,
+    };
+
+    let mut state = CollectState {
+        view_box,
+        contours: Vec::new(),
+        path_bboxes: Vec::new(),
+        fill_rule: None,
+    };
+
+    if !self_closing {
+        parser.parse_children("svg", root_transform, root_fill_rule, root_fill, &mut state, 1)?;
+    }
+
+    parser.skip_ws();
+    while parser.starts_with("<!--") {
+        parser.consume_until("<!--", "-->")?;
+        parser.skip_ws();
+    }
+    if !parser.is_eof() {
+        return Err(CoreError::SvgParse(
+            "unexpected trailing content after </svg>".into(),
+        ));
+    }
+
+    let fill_rule = state.fill_rule.or(root_fill_rule).unwrap_or(FillRule::NonZero);
+    Ok(RawOutline::new(codepoint, state.contours, fill_rule, None))
+}
+
+struct CollectState {
+    view_box: ViewBox,
+    contours: Vec<CubicContour>,
+    path_bboxes: Vec<BBox>,
+    fill_rule: Option<FillRule>,
+}
+
+fn bboxes_overlap(a: BBox, b: BBox) -> bool {
+    a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y
+}
+
+struct XmlSubsetParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> XmlSubsetParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn starts_with(&self, pat: &str) -> bool {
+        self.rest().starts_with(pat)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch.is_ascii_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn consume_until(&mut self, open: &str, close: &str) -> CoreResult<&'a str> {
+        if !self.starts_with(open) {
+            return Err(CoreError::SvgParse(format!("expected {open}")));
+        }
+        let start = self.pos + open.len();
+        let rel = self.src[start..]
+            .find(close)
+            .ok_or_else(|| CoreError::SvgParse(format!("truncated document: missing {close}")))?;
+        let content = &self.src[start..start + rel];
+        self.pos = start + rel + close.len();
+        Ok(content)
+    }
+
+    fn parse_name(&mut self) -> CoreResult<String> {
+        let start = self.pos;
+        for (idx, ch) in self.rest().char_indices() {
+            if idx == 0 {
+                if !(ch.is_ascii_alphabetic() || ch == '_') {
+                    break;
+                }
+            } else if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.')) {
+                break;
+            }
+            self.pos = start + idx + ch.len_utf8();
+        }
+        if self.pos == start {
+            return Err(CoreError::SvgParse(format!(
+                "expected XML name at byte {}",
+                self.pos
+            )));
+        }
+        Ok(self.src[start..self.pos].to_string())
+    }
+
+    fn parse_quoted_value(&mut self) -> CoreResult<String> {
+        let quote = self
+            .rest()
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+            .ok_or_else(|| CoreError::SvgParse("expected quoted attribute value".into()))?;
+        self.pos += 1;
+        let start = self.pos;
+        let rel = self.src[start..]
+            .find(quote)
+            .ok_or_else(|| CoreError::SvgParse("truncated attribute value".into()))?;
+        let raw = &self.src[start..start + rel];
+        self.pos = start + rel + 1;
+        unescape_basic_xml(raw)
+    }
+
+    fn parse_open_tag(&mut self) -> CoreResult<(String, HashMap<String, String>, bool)> {
+        if !self.starts_with("<") || self.starts_with("</") || self.starts_with("<!") || self.starts_with("<?") {
+            return Err(CoreError::SvgParse(format!(
+                "expected element open tag at byte {}",
+                self.pos
+            )));
+        }
+        self.pos += 1;
+        let tag = self.parse_name()?;
+        let mut attrs = HashMap::new();
+        loop {
+            self.skip_ws();
+            if self.is_eof() {
+                return Err(CoreError::SvgParse(format!(
+                    "truncated document inside <{tag}>"
+                )));
+            }
+            if self.starts_with("/>") {
+                self.pos += 2;
+                return Ok((tag, attrs, true));
+            }
+            if self.starts_with(">") {
+                self.pos += 1;
+                return Ok((tag, attrs, false));
+            }
+            let key = self.parse_name()?;
+            self.skip_ws();
+            if !self.starts_with("=") {
+                return Err(CoreError::SvgParse(format!(
+                    "expected '=' after attribute '{key}' in <{tag}>"
+                )));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_quoted_value()?;
+            if attrs.insert(key.clone(), val).is_some() {
+                return Err(CoreError::SvgParse(format!(
+                    "duplicate attribute '{key}' in <{tag}>"
+                )));
+            }
+        }
+    }
+
+    fn parse_close_tag(&mut self, expected: &str) -> CoreResult<()> {
+        if !self.starts_with("</") {
+            return Err(CoreError::SvgParse(format!(
+                "expected closing tag </{expected}>"
+            )));
+        }
+        self.pos += 2;
+        let name = self.parse_name()?;
+        self.skip_ws();
+        if !self.starts_with(">") {
+            return Err(CoreError::SvgParse(format!(
+                "truncated closing tag </{name}>"
+            )));
+        }
+        self.pos += 1;
+        if name != expected {
+            return Err(CoreError::SvgParse(format!(
+                "mismatched closing tag: expected </{expected}>, got </{name}>"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_children(
+        &mut self,
+        parent_tag: &str,
+        parent_transform: Affine,
+        parent_fill_rule: Option<FillRule>,
+        parent_fill: Option<&str>,
+        state: &mut CollectState,
+        depth: usize,
+    ) -> CoreResult<()> {
+        if depth > SVG_MAX_DEPTH {
+            return Err(CoreError::SvgParse("SVG nesting depth exceeded".into()));
+        }
+        loop {
+            self.skip_ws();
+            if self.is_eof() {
+                return Err(CoreError::SvgParse(format!(
+                    "truncated document: missing </{parent_tag}>"
+                )));
+            }
+            if self.starts_with("</") {
+                return self.parse_close_tag(parent_tag);
+            }
+            if self.starts_with("<!--") {
+                self.consume_until("<!--", "-->")?;
+                continue;
+            }
+            if self.starts_with("<!") || self.starts_with("<?") {
+                return Err(CoreError::SvgParse(
+                    "unsupported XML declaration or construct inside SVG".into(),
+                ));
+            }
+            if !self.starts_with("<") {
+                return Err(CoreError::SvgParse(
+                    "unexpected character data inside SVG element".into(),
+                ));
+            }
+
+            let (tag, attrs, self_closing) = self.parse_open_tag()?;
+            validate_attrs(&tag, &attrs)?;
+            let local_tf = match attrs.get("transform") {
+                Some(v) => parse_transform(v)?,
+                None => Affine::IDENTITY,
+            };
+            let combined_tf = parent_transform * local_tf;
+            let local_rule = match attrs.get("fill-rule") {
+                Some(v) => Some(parse_fill_rule(v)?),
+                None => parent_fill_rule,
+            };
+            let local_fill = match attrs.get("fill") {
+                Some(v) => {
+                    validate_fill_value(v)?;
+                    Some(v.as_str())
+                }
+                None => parent_fill,
+            };
+
+            match tag.as_str() {
+                "g" => {
+                    if !self_closing {
+                        self.parse_children(
+                            "g",
+                            combined_tf,
+                            local_rule,
+                            local_fill,
+                            state,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                "path" => {
+                    let rule = local_rule.unwrap_or(FillRule::NonZero);
+                    match state.fill_rule {
+                        Some(existing) if existing != rule => {
+                            return Err(CoreError::SvgParse(
+                                "mixed fill-rule values across paths in one SVG are unsupported"
+                                    .into(),
+                            ));
+                        }
+                        None => state.fill_rule = Some(rule),
+                        _ => {}
+                    }
+                    let d = attrs.get("d").ok_or_else(|| {
+                        CoreError::SvgParse("<path> is missing required 'd' attribute".into())
+                    })?;
+                    let mut parsed = parse_path_data(d, combined_tf, state.view_box)?;
+                    if let Some(bb) = parsed.iter().filter_map(CubicContour::bbox).reduce(BBox::union)
+                    {
+                        if state.path_bboxes.iter().any(|&prev| bboxes_overlap(prev, bb)) {
+                            return Err(CoreError::SvgParse(
+                                "overlapping independent <path> elements cannot be merged into a single RawOutline without losing per-path fill semantics"
+                                    .into(),
+                            ));
+                        }
+                        state.path_bboxes.push(bb);
+                    }
+                    state.contours.append(&mut parsed);
+                    if !self_closing {
+                        self.skip_ws();
+                        self.parse_close_tag("path")?;
+                    }
+                }
+                other => {
+                    return Err(CoreError::SvgParse(format!(
+                        "unsupported SVG element <{other}>"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn unescape_basic_xml(s: &str) -> CoreResult<String> {
+    if !s.contains('&') {
+        return Ok(s.to_string());
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 1..];
+        let semi = after
+            .find(';')
+            .ok_or_else(|| CoreError::SvgParse("unterminated XML entity".into()))?;
+        let ent = &after[..semi];
+        match ent {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                return Err(CoreError::SvgParse(format!(
+                    "unsupported XML entity &{ent};"
+                )));
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn validate_attrs(tag: &str, attrs: &HashMap<String, String>) -> CoreResult<()> {
+    for (key, val) in attrs {
+        if tag == "svg" && key == "xmlns" {
+            if val.trim() != "http://www.w3.org/2000/svg" {
+                return Err(CoreError::SvgParse(format!(
+                    "unsupported SVG xmlns '{val}'"
+                )));
+            }
+            continue;
+        }
+        let lower = val.to_ascii_lowercase();
+        if lower.contains("url(")
+            || lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("file://")
+            || lower.contains("data:")
+        {
+            return Err(CoreError::SvgParse(format!(
+                "external resource or URI reference forbidden in {tag}@{key}"
+            )));
+        }
+        if key == "href" || key == "xlink:href" {
+            return Err(CoreError::SvgParse(format!(
+                "reference attribute '{key}' is forbidden"
+            )));
+        }
+        let allowed = match tag {
+            "svg" => matches!(
+                key.as_str(),
+                "xmlns" | "viewBox" | "width" | "height" | "fill" | "fill-rule" | "transform" | "id" | "version" | "stroke"
+            ),
+            "g" => matches!(key.as_str(), "fill" | "fill-rule" | "transform" | "id" | "stroke"),
+            "path" => matches!(
+                key.as_str(),
+                "d" | "fill" | "fill-rule" | "transform" | "id" | "stroke"
+            ),
+            _ => false,
+        };
+        if !allowed {
+            return Err(CoreError::SvgParse(format!(
+                "unsupported attribute '{key}' on <{tag}>"
+            )));
+        }
+        if key == "stroke" && !val.trim().eq_ignore_ascii_case("none") {
+            return Err(CoreError::SvgParse(format!(
+                "stroked SVG paths are unsupported (stroke='{val}')"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_fill_value(val: &str) -> CoreResult<()> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Err(CoreError::SvgParse(format!(
+            "unsupported fill value '{val}' (expected solid filled path)"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_fill_rule(val: &str) -> CoreResult<FillRule> {
+    match val.trim() {
+        "nonzero" => Ok(FillRule::NonZero),
+        "evenodd" => Ok(FillRule::EvenOdd),
+        other => Err(CoreError::SvgParse(format!(
+            "unsupported fill-rule '{other}'"
+        ))),
+    }
+}
+
+fn parse_view_box(s: &str) -> CoreResult<ViewBox> {
+    let mut cur = NumScanner::new(s);
+    let mut vals = Vec::with_capacity(4);
+    while let Some(v) = cur.next_number()? {
+        vals.push(v);
+    }
+    if vals.len() != 4 {
+        return Err(CoreError::SvgParse(format!(
+            "viewBox must have exactly 4 numbers, got {}",
+            vals.len()
+        )));
+    }
+    if vals[2] <= 0.0 || vals[3] <= 0.0 {
+        return Err(CoreError::SvgParse(
+            "viewBox width and height must be positive".into(),
+        ));
+    }
+    Ok(ViewBox {
+        min_x: vals[0],
+        min_y: vals[1],
+        width: vals[2],
+        height: vals[3],
+    })
+}
+
+fn parse_transform(s: &str) -> CoreResult<Affine> {
+    let mut rest = s.trim();
+    let mut acc = Affine::IDENTITY;
+    while !rest.is_empty() {
+        let paren = rest
+            .find('(')
+            .ok_or_else(|| CoreError::SvgParse(format!("invalid transform '{s}'")))?;
+        let func = rest[..paren].trim();
+        let after_open = &rest[paren + 1..];
+        let close = after_open
+            .find(')')
+            .ok_or_else(|| CoreError::SvgParse(format!("unclosed transform '{func}'")))?;
+        let args_str = &after_open[..close];
+        let mut sc = NumScanner::new(args_str);
+        let mut args = Vec::new();
+        while let Some(n) = sc.next_number()? {
+            args.push(n);
+        }
+
+        let op = match func {
+            "matrix" if args.len() == 6 => {
+                Affine::new([args[0], args[1], args[2], args[3], args[4], args[5]])
+            }
+            "translate" if args.len() == 1 => Affine::translate((args[0], 0.0)),
+            "translate" if args.len() == 2 => Affine::translate((args[0], args[1])),
+            "scale" if args.len() == 1 => Affine::scale(args[0]),
+            "scale" if args.len() == 2 => Affine::scale_non_uniform(args[0], args[1]),
+            "rotate" if args.len() == 1 => Affine::rotate(args[0].to_radians()),
+            "rotate" if args.len() == 3 => {
+                let c = (args[1], args[2]);
+                Affine::translate(c)
+                    * Affine::rotate(args[0].to_radians())
+                    * Affine::translate((-c.0, -c.1))
+            }
+            "skewX" if args.len() == 1 => Affine::skew(args[0].to_radians().tan(), 0.0),
+            "skewY" if args.len() == 1 => Affine::skew(0.0, args[0].to_radians().tan()),
+            _ => {
+                return Err(CoreError::SvgParse(format!(
+                    "unsupported transform '{func}' with {} arguments",
+                    args.len()
+                )));
+            }
+        };
+        acc = acc * op;
+        rest = after_open[close + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+    Ok(acc)
+}
+
+struct NumScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NumScanner<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_sep(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n' | b',')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn is_number_start(&mut self) -> bool {
+        self.skip_sep();
+        matches!(self.peek(), Some(b'0'..=b'9' | b'+' | b'-' | b'.'))
+    }
+
+    fn next_number(&mut self) -> CoreResult<Option<f64>> {
+        self.skip_sep();
+        let start = self.pos;
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if matches!(self.peek(), Some(b'.')) {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            return Err(CoreError::SvgParse(format!(
+                "invalid number token at byte {start}"
+            )));
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(CoreError::SvgParse(format!(
+                    "invalid exponent in number at byte {start}"
+                )));
+            }
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| CoreError::SvgParse("non-UTF8 number token".into()))?;
+        let val: f64 = slice
+            .parse()
+            .map_err(|e| CoreError::SvgParse(format!("failed to parse number '{slice}': {e}")))?;
+        if !val.is_finite() {
+            return Err(CoreError::SvgParse(format!(
+                "non-finite number '{slice}' in SVG"
+            )));
+        }
+        Ok(Some(val))
+    }
+
+    fn require_number(&mut self) -> CoreResult<f64> {
+        self.next_number()?
+            .ok_or_else(|| CoreError::SvgParse("unexpected end of SVG path numbers".into()))
+    }
+}
+
+fn parse_path_data(d: &str, affine: Affine, vb: ViewBox) -> CoreResult<Vec<CubicContour>> {
+    let mut sc = NumScanner::new(d);
+    let mut contours = Vec::new();
+    let mut current: Vec<CubicSegment> = Vec::new();
+    let mut start = KPoint::ZERO;
+    let mut cursor = KPoint::ZERO;
+    let mut in_subpath = false;
+    let mut prev_cmd: Option<u8> = None;
+    let mut last_cubic_ctrl: Option<KPoint> = None;
+    let mut last_quad_ctrl: Option<KPoint> = None;
+    let mut cmd: u8 = 0;
+
+    let map_seg = |p0: KPoint, p1: KPoint, p2: KPoint, p3: KPoint| -> CoreResult<CubicSegment> {
+        Ok(CubicSegment::new(
+            vb.map_point(affine * p0)?,
+            vb.map_point(affine * p1)?,
+            vb.map_point(affine * p2)?,
+            vb.map_point(affine * p3)?,
+        ))
+    };
+
+    let finalize_subpath =
+        |contours: &mut Vec<CubicContour>,
+         current: &mut Vec<CubicSegment>,
+         cursor: KPoint,
+         start: KPoint,
+         explicit_close: bool|
+         -> CoreResult<()> {
+            let dist = cursor.distance(start);
+            if !explicit_close && dist > SVG_CLOSURE_TOL {
+                return Err(CoreError::SvgParse(format!(
+                    "unclosed SVG subpath (gap={dist:.4})"
+                )));
+            }
+            if dist > 1e-6 {
+                let line = CubicSegment::from_line(
+                    Point::new(cursor.x, cursor.y),
+                    Point::new(start.x, start.y),
+                );
+                current.push(map_seg(
+                    line.p0.to_kurbo(),
+                    line.p1.to_kurbo(),
+                    line.p2.to_kurbo(),
+                    line.p3.to_kurbo(),
+                )?);
+            }
+            if current.is_empty() {
+                return Err(CoreError::SvgParse("empty SVG subpath".into()));
+            }
+            contours.push(CubicContour::new(std::mem::take(current)));
+            Ok(())
+        };
+
+    loop {
+        sc.skip_sep();
+        match sc.peek() {
+            None => break,
+            Some(b @ (b'A'..=b'Z' | b'a'..=b'z')) => {
+                cmd = b;
+                sc.pos += 1;
+            }
+            Some(_) if cmd != 0 => {
+                // Implicit repeated command; after M/m implicit pairs become L/l.
+                if cmd == b'M' {
+                    cmd = b'L';
+                } else if cmd == b'm' {
+                    cmd = b'l';
+                }
+            }
+            Some(other) => {
+                return Err(CoreError::SvgParse(format!(
+                    "unexpected character '{}' in SVG path data",
+                    other as char
+                )));
+            }
+        }
+
+        match cmd {
+            b'M' | b'm' => {
+                if in_subpath {
+                    finalize_subpath(&mut contours, &mut current, cursor, start, false)?;
+                }
+                let x = sc.require_number()?;
+                let y = sc.require_number()?;
+                let p = if cmd == b'm' && prev_cmd.is_some() {
+                    KPoint::new(cursor.x + x, cursor.y + y)
+                } else {
+                    KPoint::new(x, y)
+                };
+                start = p;
+                cursor = p;
+                in_subpath = true;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                prev_cmd = Some(cmd);
+                // Any subsequent coordinate pairs before next command are implicit lineto.
+                if sc.is_number_start() {
+                    cmd = if cmd == b'm' { b'l' } else { b'L' };
+                }
+            }
+            b'L' | b'l' => {
+                ensure_subpath(in_subpath)?;
+                let x = sc.require_number()?;
+                let y = sc.require_number()?;
+                let p = if cmd == b'l' {
+                    KPoint::new(cursor.x + x, cursor.y + y)
+                } else {
+                    KPoint::new(x, y)
+                };
+                let line = CubicSegment::from_line(Point::from(cursor), Point::from(p));
+                current.push(map_seg(
+                    line.p0.to_kurbo(),
+                    line.p1.to_kurbo(),
+                    line.p2.to_kurbo(),
+                    line.p3.to_kurbo(),
+                )?);
+                cursor = p;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                prev_cmd = Some(cmd);
+            }
+            b'H' | b'h' => {
+                ensure_subpath(in_subpath)?;
+                let x = sc.require_number()?;
+                let p = if cmd == b'h' {
+                    KPoint::new(cursor.x + x, cursor.y)
+                } else {
+                    KPoint::new(x, cursor.y)
+                };
+                let line = CubicSegment::from_line(Point::from(cursor), Point::from(p));
+                current.push(map_seg(
+                    line.p0.to_kurbo(),
+                    line.p1.to_kurbo(),
+                    line.p2.to_kurbo(),
+                    line.p3.to_kurbo(),
+                )?);
+                cursor = p;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                prev_cmd = Some(cmd);
+            }
+            b'V' | b'v' => {
+                ensure_subpath(in_subpath)?;
+                let y = sc.require_number()?;
+                let p = if cmd == b'v' {
+                    KPoint::new(cursor.x, cursor.y + y)
+                } else {
+                    KPoint::new(cursor.x, y)
+                };
+                let line = CubicSegment::from_line(Point::from(cursor), Point::from(p));
+                current.push(map_seg(
+                    line.p0.to_kurbo(),
+                    line.p1.to_kurbo(),
+                    line.p2.to_kurbo(),
+                    line.p3.to_kurbo(),
+                )?);
+                cursor = p;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                prev_cmd = Some(cmd);
+            }
+            b'C' | b'c' => {
+                ensure_subpath(in_subpath)?;
+                let (x1, y1, x2, y2, x, y) = (
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                );
+                let (c1, c2, p) = if cmd == b'c' {
+                    (
+                        KPoint::new(cursor.x + x1, cursor.y + y1),
+                        KPoint::new(cursor.x + x2, cursor.y + y2),
+                        KPoint::new(cursor.x + x, cursor.y + y),
+                    )
+                } else {
+                    (KPoint::new(x1, y1), KPoint::new(x2, y2), KPoint::new(x, y))
+                };
+                current.push(map_seg(cursor, c1, c2, p)?);
+                last_cubic_ctrl = Some(c2);
+                last_quad_ctrl = None;
+                cursor = p;
+                prev_cmd = Some(cmd);
+            }
+            b'S' | b's' => {
+                ensure_subpath(in_subpath)?;
+                let c1 = match (prev_cmd, last_cubic_ctrl) {
+                    (Some(b'C' | b'c' | b'S' | b's'), Some(lc)) => {
+                        KPoint::new(2.0 * cursor.x - lc.x, 2.0 * cursor.y - lc.y)
+                    }
+                    _ => cursor,
+                };
+                let (x2, y2, x, y) = (
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                );
+                let (c2, p) = if cmd == b's' {
+                    (
+                        KPoint::new(cursor.x + x2, cursor.y + y2),
+                        KPoint::new(cursor.x + x, cursor.y + y),
+                    )
+                } else {
+                    (KPoint::new(x2, y2), KPoint::new(x, y))
+                };
+                current.push(map_seg(cursor, c1, c2, p)?);
+                last_cubic_ctrl = Some(c2);
+                last_quad_ctrl = None;
+                cursor = p;
+                prev_cmd = Some(cmd);
+            }
+            b'Q' | b'q' => {
+                ensure_subpath(in_subpath)?;
+                let (x1, y1, x, y) = (
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                    sc.require_number()?,
+                );
+                let (c, p) = if cmd == b'q' {
+                    (
+                        KPoint::new(cursor.x + x1, cursor.y + y1),
+                        KPoint::new(cursor.x + x, cursor.y + y),
+                    )
+                } else {
+                    (KPoint::new(x1, y1), KPoint::new(x, y))
+                };
+                let raised = CubicSegment::from_quad(Point::from(cursor), Point::from(c), Point::from(p));
+                current.push(map_seg(
+                    raised.p0.to_kurbo(),
+                    raised.p1.to_kurbo(),
+                    raised.p2.to_kurbo(),
+                    raised.p3.to_kurbo(),
+                )?);
+                last_quad_ctrl = Some(c);
+                last_cubic_ctrl = None;
+                cursor = p;
+                prev_cmd = Some(cmd);
+            }
+            b'T' | b't' => {
+                ensure_subpath(in_subpath)?;
+                let c = match (prev_cmd, last_quad_ctrl) {
+                    (Some(b'Q' | b'q' | b'T' | b't'), Some(lq)) => {
+                        KPoint::new(2.0 * cursor.x - lq.x, 2.0 * cursor.y - lq.y)
+                    }
+                    _ => cursor,
+                };
+                let (x, y) = (sc.require_number()?, sc.require_number()?);
+                let p = if cmd == b't' {
+                    KPoint::new(cursor.x + x, cursor.y + y)
+                } else {
+                    KPoint::new(x, y)
+                };
+                let raised = CubicSegment::from_quad(Point::from(cursor), Point::from(c), Point::from(p));
+                current.push(map_seg(
+                    raised.p0.to_kurbo(),
+                    raised.p1.to_kurbo(),
+                    raised.p2.to_kurbo(),
+                    raised.p3.to_kurbo(),
+                )?);
+                last_quad_ctrl = Some(c);
+                last_cubic_ctrl = None;
+                cursor = p;
+                prev_cmd = Some(cmd);
+            }
+            b'Z' | b'z' => {
+                ensure_subpath(in_subpath)?;
+                finalize_subpath(&mut contours, &mut current, cursor, start, true)?;
+                cursor = start;
+                in_subpath = false;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                prev_cmd = Some(cmd);
+                cmd = 0;
+            }
+            other => {
+                return Err(CoreError::SvgParse(format!(
+                    "unsupported SVG path command '{}'",
+                    other as char
+                )));
+            }
+        }
+    }
+
+    if in_subpath {
+        finalize_subpath(&mut contours, &mut current, cursor, start, false)?;
+    }
+    Ok(contours)
+}
+
+fn ensure_subpath(in_subpath: bool) -> CoreResult<()> {
+    if !in_subpath {
+        return Err(CoreError::SvgParse(
+            "SVG path drawing command before moveto".into(),
+        ));
+    }
+    Ok(())
+}

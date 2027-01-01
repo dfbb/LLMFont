@@ -1,0 +1,21 @@
+[package]
+name = "llmfont-gen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fontdiffuser = ["dep:llmfont-vec"]
+
+[dependencies]
+hex.workspace = true
+llmfont-core.workspace = true
+llmfont-kage.workspace = true
+llmfont-mlx.workspace = true
+llmfont-pathops.workspace = true
+llmfont-vec = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

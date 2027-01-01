@@ -1,0 +1,15 @@
+[package]
+name = "llmfont-vec"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+kurbo.workspace = true
+llmfont-core.workspace = true
+llmfont-img.workspace = true
+llmfont-mlx.workspace = true
+llmfont-pathops.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
