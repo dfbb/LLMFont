@@ -149,7 +149,10 @@ pub fn render_contact_sheet(
         let text_y = y0 + cell / 3;
         draw_text(&mut img, pad + 4, text_y, &cp_label, TEXT_COLOR);
         if let Some(ref tag) = entry.label {
-            draw_text(&mut img, pad + 4, text_y + 12, tag, TEXT_COLOR);
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() && trimmed != cp_label {
+                draw_text(&mut img, pad + 4, text_y + 12, trimmed, TEXT_COLOR);
+            }
         }
 
         // Candidate cell.

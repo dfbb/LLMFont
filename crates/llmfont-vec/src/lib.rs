@@ -29,8 +29,9 @@ pub use pipeline::{
     VectorizerBackend,
 };
 pub use starvector_model::{
-    parse_starvector_svg, preprocess_sample_for_siglip, LmLayerWeights, StarVectorGenConfig,
-    StarVectorModel, StarVectorVectorizer, StarVectorWeights, VisionLayerWeights,
+    apply_repetition_penalty, has_degenerate_ngram_loop, parse_starvector_svg,
+    preprocess_sample_for_siglip, LmLayerWeights, StarVectorGenConfig, StarVectorModel,
+    StarVectorVectorizer, StarVectorWeights, VisionLayerWeights,
 };
 pub use starvector_tokenizer::{
     validate_starvector_contract, StarVectorModelConfig, StarVectorTokenizer, SvgSpecialTokens,

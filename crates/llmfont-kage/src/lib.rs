@@ -16,6 +16,7 @@ pub use kage_syntax::{
 };
 pub use renderer::{render_brush_fallback, render_kage, render_skeleton, BrushProfile, KageStyle};
 pub use skeleton::{
-    extract_skeleton, extract_skeleton_by_name, skeleton_similarity, ComponentNode, ExpandedStroke,
-    ExpansionLimits, LayoutKind, PlacementBox, StructuralSkeleton,
+    estimate_connected_components, extract_skeleton, extract_skeleton_by_name, skeleton_similarity,
+    stroke_centerline, ComponentNode, ExpandedStroke, ExpansionLimits, LayoutKind, PlacementBox,
+    StructuralSkeleton, STROKE_CONNECT_TOL,
 };

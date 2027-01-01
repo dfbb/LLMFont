@@ -157,11 +157,14 @@ fn stage_noto_and_gw(tmp: &Path, work: &Path, charset: &TargetCharset) {
         );
     }
     let manifest = NotoPinManifest {
-        serif_sc: "NotoSerifSC-Regular.ttf".into(),
-        sans_sc: "NotoSansSC-Regular.ttf".into(),
-        serif: "NotoSerif-Regular.ttf".into(),
-        sans: "NotoSans-Regular.ttf".into(),
-        symbols: "NotoSansSymbols-Regular.ttf".into(),
+        slots: llmfont_ttf::NotoPinManifest {
+            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
+            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
+            serif: Some("NotoSerif-Regular.ttf".into()),
+            sans: Some("NotoSans-Regular.ttf".into()),
+            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
+            math: None,
+        },
         packages,
     };
     fs::write(
@@ -680,4 +683,105 @@ fn cli_build_requires_glyph_standard_and_finetune_validates_target_max_len() {
         .output()
         .unwrap();
     assert_eq!(ft.status.code(), Some(3));
+}
+
+#[test]
+fn build_empty_samples_dir_errors_subset_supplements_style_pool_and_style_zh_defaults() {
+    use clap::Parser;
+    use llmfont_cli::{Cli, Commands};
+
+    // Bug #12: BuildArgs::style_zh defaults to "常规体" matching CompileArgs.
+    let parsed = Cli::try_parse_from(["llmfont", "build", "--output", "out.ttf"]).unwrap();
+    match parsed.command {
+        Commands::Build(b) => assert_eq!(b.style_zh.as_deref(), Some("常规体")),
+        other => panic!("expected Build, got {other:?}"),
+    }
+
+    let tmp = tempdir().unwrap();
+    let charset = TargetCharset::standard().unwrap();
+    let work = tmp.path().join("work-dir-test");
+    stage_noto_and_gw(tmp.path(), &work, &charset);
+
+    // Bug #10a: explicit --samples-dir discovering 0 valid Han samples MUST fail immediately.
+    let empty_dir = tmp.path().join("empty-samples");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let mut extractor = SampleGlyphExtractor::new(
+        VectorizeConfig {
+            mode: VectorizeMode::Geometric,
+            ..VectorizeConfig::default()
+        },
+        HybridPolicyConfig::default(),
+        StarVectorProvider::Disabled,
+    )
+    .unwrap();
+    let mut transport = MockCodexAdapter::default();
+    let empty_args = BuildArgs {
+        samples_manifest: None,
+        samples_dir: Some(empty_dir),
+        vectorizer: VectorizerChoice::Geometric,
+        chars: Some("中".into()),
+        ..base_build_args(&work, &tmp.path().join("empty.ttf"), Path::new("unused"), None)
+    };
+    assert!(matches!(
+        run_build_with_synthesizer(
+            &empty_args,
+            &mut extractor,
+            &mut transport,
+            "flowvecfont-ref-xl",
+            "m-hash",
+            || panic!("must fail on empty samples-dir before synth load"),
+        ),
+        Err(CliError::Input(_))
+    ));
+
+    // Bug #10b: --chars targeting missing chars only ('中','永') with a 2-level single-calligrapher
+    // directory containing 6 unrelated samples MUST deterministically supplement style_pool (>=4)
+    // and succeed cleanly.
+    let single_style_dir = tmp.path().join("kai-single");
+    for (idx, ch) in ['一', '十', '口', '日', '木', '水'].iter().enumerate() {
+        let ch_dir = single_style_dir.join(ch.to_string());
+        fs::create_dir_all(&ch_dir).unwrap();
+        write_sample_bmp(&ch_dir.join(format!("{idx}.bmp")), true, 0);
+    }
+    let subset_args = BuildArgs {
+        samples_manifest: None,
+        samples_dir: Some(single_style_dir),
+        vectorizer: VectorizerChoice::Geometric,
+        chars: Some("中,永".into()),
+        ..base_build_args(&work, &tmp.path().join("subset.ttf"), Path::new("unused"), None)
+    };
+    let (rep, _code) = run_build_with_synthesizer(
+        &subset_args,
+        &mut extractor,
+        &mut transport,
+        "flowvecfont-ref-xl",
+        "m-hash",
+        || {
+            Ok(Box::new(FakeSynth {
+                calls: Arc::new(AtomicUsize::new(0)),
+                hard_chars: BTreeSet::new(),
+                charset: charset.clone(),
+            }) as Box<dyn MissingGlyphSynthesizer>)
+        },
+    )
+    .unwrap();
+    assert!(rep.compiled_han >= 6, "compiled_han={}", rep.compiled_han);
+    assert_eq!(rep.generated_count, 2);
+
+    // Bug #11: production `build --vectorizer star-vector` without STARVECTOR_ASSET_ID MUST error.
+    let sv_err = Command::new(env!("CARGO_BIN_EXE_llmfont"))
+        .args([
+            "build",
+            "--work-dir",
+            work.to_str().unwrap(),
+            "--output",
+            tmp.path().join("sv-missing.ttf").to_str().unwrap(),
+            "--vectorizer",
+            "star-vector",
+            "--offline",
+            "--allow-subset",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sv_err.status.code(), Some(3));
 }

@@ -256,3 +256,117 @@ fn kage_transforms_are_preserved_applied_and_never_treated_as_aliases() {
     assert!(!sk_bad.structural_basis_available);
     assert!(!sk_bad.has_reliable_decomposition);
 }
+
+#[test]
+fn expected_connected_components_reflects_stroke_intersection_and_adjacency() {
+    use llmfont_kage::estimate_connected_components;
+
+    let idx = index_from(&[
+        // Cross (+): 2 intersecting strokes -> 1 connected component
+        ("cross", "1:0:0:20:100:180:100$1:0:0:100:20:100:180"),
+        // 大: horiz + vertical-slash + right-falling touching horiz -> 1 connected component
+        ("da", "1:0:0:17:73:183:73$7:0:7:100:16:100:49:100:153:14:185$2:7:0:110:73:118:147:177:177"),
+        // 国-like: outer box + disjoint inner bar -> 2 connected components
+        ("box_inner", "1:0:0:20:20:180:20$1:0:0:180:20:180:180$1:0:0:20:180:180:180$1:0:0:20:20:20:180$1:0:0:70:100:130:100"),
+        // Three parallel bars separated by > 6.0 KAGE units -> 3 connected components
+        ("san", "1:0:0:40:40:160:40$1:0:0:50:100:150:100$1:0:0:20:160:180:160"),
+        // Two strokes separated by exactly 5.0 (<= 6.0 tolerance) -> 1 connected component
+        ("near_touch", "1:0:0:20:100:95:100$1:0:0:100:100:180:100"),
+    ]);
+
+    let sk_cross = extract_skeleton_by_name(&idx, "cross", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_cross.expected_connected_components, 1);
+
+    let sk_da = extract_skeleton_by_name(&idx, "da", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_da.expected_connected_components, 1);
+
+    let sk_box = extract_skeleton_by_name(&idx, "box_inner", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_box.expected_connected_components, 2);
+
+    let sk_san = extract_skeleton_by_name(&idx, "san", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_san.expected_connected_components, 3);
+    assert_eq!(estimate_connected_components(&sk_san.strokes), 3);
+
+    let sk_near = extract_skeleton_by_name(&idx, "near_touch", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_near.expected_connected_components, 1);
+}
+
+#[test]
+fn top_level_inline_strokes_and_invalid_placement_boxes_block_reliable_decomposition() {
+    let idx = index_from(&[
+        ("part_a", "1:0:0:20:20:180:20"),
+        ("part_b", "1:0:0:20:180:180:180"),
+        // Mirrors real u9955-g (饕): 2 components + 10 top-level inline strokes, reached via alias!
+        ("u9955", "99:0:0:0:0:200:200:u9955-g"),
+        (
+            "u9955-g",
+            "99:0:0:5:10:102:102:part_a\
+             $1:0:0:138:24:176:24$1:0:0:138:12:138:34$1:0:0:106:34:178:34\
+             $1:0:0:106:34:106:73$1:0:0:178:34:171:47$1:0:0:106:52:165:47\
+             $1:0:0:133:37:133:61$1:0:0:130:71:109:97$1:0:0:150:71:182:94\
+             $99:0:0:0:30:200:199:part_b$1:0:0:130:71:150:71",
+        ),
+        // Mirrors real u56ca-g (囊): out-of-bounds y1=-23 and overlapping boxes (IoU = 0.80)
+        (
+            "u56ca-g",
+            "99:0:0:0:0:200:180:part_a$99:0:0:0:-23:200:202:part_b",
+        ),
+        // Mirrors real u91d1-g (金): full-canvas overlapping layers (IoU ~ 0.97)
+        (
+            "u91d1-g",
+            "99:0:0:0:0:200:206:part_a$99:0:0:0:0:200:200:part_b",
+        ),
+        // Degenerate thin box (< 20 KAGE units wide)
+        (
+            "thin_box",
+            "99:0:0:0:0:12:200:part_a$99:0:0:100:0:200:200:part_b",
+        ),
+        // Clean valid top-level left-right partition with 0 inline strokes
+        (
+            "clean_lr",
+            "99:0:0:0:0:100:200:part_a$99:0:0:100:0:200:200:part_b",
+        ),
+    ]);
+
+    let sk_tao = extract_skeleton(&idx, '饕', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_tao.top_level_inline_strokes, 10, "must count inline strokes even behind alias");
+    assert!(sk_tao.structural_basis_available);
+    assert!(!sk_tao.has_reliable_decomposition, "u9955-g with inline strokes must not be reliable");
+
+    let sk_nang = extract_skeleton_by_name(&idx, "u56ca-g", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_nang.top_level_inline_strokes, 0);
+    assert!(!sk_nang.has_valid_top_level_partition);
+    assert!(sk_nang.structural_basis_available);
+    assert!(!sk_nang.has_reliable_decomposition);
+
+    let sk_jin = extract_skeleton_by_name(&idx, "u91d1-g", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_jin.top_level_inline_strokes, 0);
+    assert!(!sk_jin.has_valid_top_level_partition);
+    assert!(sk_jin.structural_basis_available);
+    assert!(!sk_jin.has_reliable_decomposition);
+
+    let sk_thin = extract_skeleton_by_name(&idx, "thin_box", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert!(!sk_thin.has_valid_top_level_partition);
+    assert!(!sk_thin.has_reliable_decomposition);
+
+    let sk_clean = extract_skeleton_by_name(&idx, "clean_lr", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert_eq!(sk_clean.top_level_inline_strokes, 0);
+    assert!(sk_clean.has_valid_top_level_partition);
+    assert!(sk_clean.has_reliable_decomposition);
+    assert!(sk_clean.can_reassemble_components());
+
+    assert!(!sk_tao.can_reassemble_components());
+    assert!(!sk_nang.can_reassemble_components());
+    assert!(!sk_jin.can_reassemble_components());
+    assert!(!sk_thin.can_reassemble_components());
+
+    // Legacy cached JSON defaulting `has_valid_top_level_partition = false` must NOT allow reassembly.
+    let mut legacy = sk_clean.clone();
+    legacy.has_valid_top_level_partition = false;
+    assert!(!legacy.can_reassemble_components());
+
+    // Missing root component IDs must also block reassembly.
+    let mut no_roots = sk_clean;
+    no_roots.root_component_ids.clear();
+    assert!(!no_roots.can_reassemble_components());
+}

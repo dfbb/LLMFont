@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use llmfont_cli::{
-    prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle, verify_offline_preflight,
-    AssetFetcher, CliError, ModelPaths, NotoPinManifest, NotoPinPackage, WorkspaceOverrides,
-    WorkspaceSession,
+    prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle,
+    verify_offline_preflight_for_mode, AssetFetcher, CliError, ModelPaths, NotoPinManifest,
+    NotoPinPackage, WorkspaceOverrides, WorkspaceSession,
 };
 use llmfont_core::{
     CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point, TargetCharset,
@@ -110,11 +110,14 @@ fn create_staged_noto_dir(dir: &Path, charset: &TargetCharset, drop_symbol: Opti
     }
 
     let manifest = NotoPinManifest {
-        serif_sc: "NotoSerifSC-Regular.ttf".into(),
-        sans_sc: "NotoSansSC-Regular.ttf".into(),
-        serif: "NotoSerif-Regular.ttf".into(),
-        sans: "NotoSans-Regular.ttf".into(),
-        symbols: "NotoSansSymbols-Regular.ttf".into(),
+        slots: llmfont_ttf::NotoPinManifest {
+            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
+            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
+            serif: Some("NotoSerif-Regular.ttf".into()),
+            sans: Some("NotoSans-Regular.ttf".into()),
+            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
+            math: None,
+        },
         packages,
     };
     fs::write(
@@ -503,7 +506,7 @@ fn prepare_glyphwiki_models_exclude_fontdiffuser_and_offline_preflight_checks_al
     assert!(snap.assets.iter().all(|a| !a.asset_id.contains("fontdiffuser")));
 
     // Offline pre-flight passes when intact.
-    verify_offline_preflight(&store, StylePairing::Serif, &charset).unwrap();
+    verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, true).unwrap();
 
     // Tampering cached safetensors bytes MUST fail via SafetensorsCache::verify_cached.
     let fvf_cached = model_report.flowvecfont_cached_path.unwrap();
@@ -511,7 +514,7 @@ fn prepare_glyphwiki_models_exclude_fontdiffuser_and_offline_preflight_checks_al
     let mut bad_fvf = orig_fvf.clone();
     bad_fvf[0] ^= 0xFF;
     fs::write(&fvf_cached, &bad_fvf).unwrap();
-    let err = verify_offline_preflight(&store, StylePairing::Serif, &charset).unwrap_err();
+    let err = verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, true).unwrap_err();
     assert!(matches!(err, CliError::AssetVerification { .. }));
     fs::write(&fvf_cached, &orig_fvf).unwrap();
 
@@ -525,6 +528,184 @@ fn prepare_glyphwiki_models_exclude_fontdiffuser_and_offline_preflight_checks_al
     let mut bytes = fs::read(&cached_noto).unwrap();
     bytes[10] ^= 0xAA;
     fs::write(&cached_noto, bytes).unwrap();
-    let err = verify_offline_preflight(&store, StylePairing::Serif, &charset).unwrap_err();
+    let err = verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, true).unwrap_err();
     assert!(matches!(err, CliError::AssetVerification { .. }));
+}
+
+#[test]
+fn prepare_supports_optional_sixth_math_slot_and_records_fingerprints() {
+    let tmp = tempdir().unwrap();
+    let charset = TargetCharset::standard().unwrap();
+    let work = tmp.path().join("work-math");
+    let staged = tmp.path().join("staged-math");
+    fs::create_dir_all(&staged).unwrap();
+
+    // Move U+2252 ('≒') strictly into the optional 6th Math slot (`NotoSansMath-Regular.ttf`).
+    let (mut cjk, mut latin, mut symbols, mut math) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &ch in charset.fallback_chars() {
+        let cp = ch as u32;
+        if ch == '\u{2252}' {
+            math.push(ch);
+        } else if cp <= 0x04FF || ch == ' ' {
+            latin.push(ch);
+        } else if (0x2460..=0x25FF).contains(&cp) || ch == '\u{20AC}' {
+            symbols.push(ch);
+        } else {
+            cjk.push(ch);
+        }
+    }
+    fs::write(staged.join("OFL.txt"), b"SIL Open Font License 1.1\n").unwrap();
+    let mut packages = BTreeMap::new();
+    for (slot, filename, chars) in [
+        (NotoFontSlot::SerifSc, "NotoSerifSC-Regular.ttf", &cjk),
+        (NotoFontSlot::SansSc, "NotoSansSC-Regular.ttf", &cjk),
+        (NotoFontSlot::Serif, "NotoSerif-Regular.ttf", &latin),
+        (NotoFontSlot::Sans, "NotoSans-Regular.ttf", &latin),
+        (NotoFontSlot::Symbols, "NotoSansSymbols-Regular.ttf", &symbols),
+        (NotoFontSlot::Math, "NotoSansMath-Regular.ttf", &math),
+    ] {
+        let bytes = build_synthetic_ttf(chars, &charset);
+        fs::write(staged.join(filename), &bytes).unwrap();
+        packages.insert(
+            slot.manifest_key().to_string(),
+            NotoPinPackage {
+                version: "2.539".into(),
+                license: "OFL-1.1".into(),
+                sha256: sha256_hex(&bytes),
+                url: None,
+                ofl_notice: Some("OFL.txt".into()),
+            },
+        );
+    }
+    let manifest = NotoPinManifest {
+        slots: llmfont_ttf::NotoPinManifest {
+            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
+            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
+            serif: Some("NotoSerif-Regular.ttf".into()),
+            sans: Some("NotoSans-Regular.ttf".into()),
+            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
+            math: Some("NotoSansMath-Regular.ttf".into()),
+        },
+        packages,
+    };
+    fs::write(
+        staged.join("noto-manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let (gw_newest, gw_all) = build_full_han_glyphwiki_dumps(&tmp.path().join("gw-math"), &charset, false);
+    let ckpt_path = tmp.path().join("models/flowvecfont/model.ckpt");
+    fs::create_dir_all(ckpt_path.parent().unwrap()).unwrap();
+    build_tiny_ckpt(&ckpt_path);
+    let sv_dir = tmp.path().join("sv-math");
+    build_tiny_sharded_safetensors(&sv_dir);
+
+    let mut store = WorkspaceSession::open_writer(&work, ws_overrides()).unwrap();
+    let noto_rep = prepare_noto_bundle(
+        &mut store,
+        Some(&staged),
+        None,
+        true,
+        StylePairing::Serif,
+        &charset,
+        &ForbidNetworkFetcher,
+    )
+    .unwrap();
+    assert_eq!(noto_rep.fallback_coverage_count, 963);
+    prepare_glyphwiki_index(&mut store, &gw_newest, Some(&gw_all), &charset).unwrap();
+    // Missing FLOWVECFONT_ASSET_ID MUST fail preflight loudly (never silently Ok(())).
+    assert!(matches!(
+        verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, false),
+        Err(CliError::AssetVerification { .. })
+    ));
+
+    let model_rep = prepare_model_assets(
+        &mut store,
+        &ModelPaths {
+            flowvecfont_ckpt: Some(ckpt_path.clone()),
+            starvector_dir: Some(sv_dir.clone()),
+            #[cfg(feature = "fontdiffuser")]
+            fontdiffuser_dir: None,
+        },
+    )
+    .unwrap();
+
+    // Every asset record must store a fast fingerprint in metadata_json.
+    for aid in [
+        llmfont_cli::NOTO_ASSET_ID,
+        llmfont_cli::GLYPHWIKI_ASSET_ID,
+        llmfont_cli::FLOWVECFONT_ASSET_ID,
+        llmfont_cli::STARVECTOR_ASSET_ID,
+    ] {
+        let meta_raw = store
+            .get_asset(aid)
+            .unwrap()
+            .unwrap()
+            .metadata_json
+            .unwrap();
+        let meta_val: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert!(meta_val.get("fingerprint").is_some(), "{aid} missing fingerprint");
+    }
+    let gw_meta: serde_json::Value = serde_json::from_str(
+        &store
+            .get_asset(llmfont_cli::GLYPHWIKI_ASSET_ID)
+            .unwrap()
+            .unwrap()
+            .metadata_json
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(gw_meta.get("source_dump_fingerprint").is_some());
+    assert!(gw_meta.get("all_versions_fingerprint").is_some());
+
+    // Warm prepare_glyphwiki_index with unchanged dump skips recompilation (mtime untouched).
+    let kidx_path = work.join("assets/glyphwiki/gbk-closure.kidx");
+    let kidx_mtime_before = fs::metadata(&kidx_path).unwrap().modified().unwrap();
+    prepare_glyphwiki_index(&mut store, &gw_newest, Some(&gw_all), &charset).unwrap();
+    let kidx_mtime_after = fs::metadata(&kidx_path).unwrap().modified().unwrap();
+    assert_eq!(kidx_mtime_before, kidx_mtime_after, "unchanged GlyphWiki dump should reuse cached .kidx");
+
+    // Preflight fast-path passes on intact assets.
+    verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, true).unwrap();
+
+    // Corrupting `{sha256}.meta.json` MUST fail even when `.safetensors` fingerprint is unchanged.
+    let fvf_key = model_rep.flowvecfont_cache_key.unwrap();
+    let meta_path = work
+        .join("cache/safetensors")
+        .join(format!("{fvf_key}.meta.json"));
+    let orig_meta = fs::read(&meta_path).unwrap();
+    fs::write(&meta_path, b"{not valid json").unwrap();
+    assert!(matches!(
+        verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, false),
+        Err(CliError::AssetVerification { .. })
+    ));
+    fs::write(&meta_path, orig_meta).unwrap();
+
+    // Removing StarVector shard: geometric preflight (require_starvector=false) still passes,
+    // while full preflight (require_starvector=true) fails.
+    fs::remove_file(sv_dir.join("model-00001-of-00002.safetensors")).unwrap();
+    verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, false).unwrap();
+    assert!(verify_offline_preflight_for_mode(&store, StylePairing::Serif, &charset, true).is_err());
+
+    // Non-OFL-1.1 license on the optional math slot MUST be rejected.
+    let mut bad_math = manifest;
+    bad_math.packages.get_mut("math").unwrap().license = "Proprietary".into();
+    fs::write(
+        staged.join("noto-manifest.json"),
+        serde_json::to_vec_pretty(&bad_math).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        prepare_noto_bundle(
+            &mut store,
+            Some(&staged),
+            None,
+            true,
+            StylePairing::Serif,
+            &charset,
+            &ForbidNetworkFetcher,
+        ),
+        Err(CliError::AssetVerification { .. })
+    ));
 }

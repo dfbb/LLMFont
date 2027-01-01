@@ -27,7 +27,9 @@ use write_fonts::FontBuilder;
 use crate::cu2qu::{convert_glyph_to_quad, QuadContour};
 use crate::error::{TtfError, TtfResult};
 use crate::noto::{FallbackGlyphSource, NotoBundle, StylePairing, TargetStyleMetrics};
-use crate::verify::{verify_ttf_bytes, verify_ttf_file, ReadbackExpectations, ReadbackReport};
+use crate::verify::{
+    verify_ttf_bytes, verify_ttf_file, ReadbackExpectations, ReadbackReport, READBACK_CU2QU_SLACK,
+};
 
 static TMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -527,14 +529,16 @@ fn compile_inner(
 
     let ascender = CANONICAL_ASCENDER as i16;
     let descender = CANONICAL_DESCENDER as i16;
+    // Deterministic OpenType LongDateTime: 2026-01-01T00:00:00Z (seconds since 1904-01-01T00:00:00Z).
+    const DETERMINISTIC_HEAD_TIMESTAMP: i64 = 3_850_070_400;
     let head = Head {
         font_revision: Fixed::from_f64(options.metadata.version_number),
         checksum_adjustment: 0,
         magic_number: 0x5F0F_3CF5,
         flags: HeadFlags::BASELINE_AT_Y_0 | HeadFlags::LSB_AT_X_0,
         units_per_em: CANONICAL_UPEM as u16,
-        created: LongDateTime::new(0),
-        modified: LongDateTime::new(0),
+        created: LongDateTime::new(DETERMINISTIC_HEAD_TIMESTAMP),
+        modified: LongDateTime::new(DETERMINISTIC_HEAD_TIMESTAMP),
         x_min: global_x_min,
         y_min: global_y_min,
         x_max: global_x_max,
@@ -689,7 +693,7 @@ fn compile_inner(
             non_space_codepoints,
             original_glyphs: by_cp.values().map(|g| (*g).clone()).collect(),
             expected_sample_codepoints: options.confirmed_sample_codepoints.clone(),
-            max_cu2qu_error: options.cu2qu_max_error + 1.5,
+            max_cu2qu_error: options.cu2qu_max_error + READBACK_CU2QU_SLACK,
             sample_iou_threshold: options.sample_iou_threshold,
             sample_raster_size: options.sample_raster_size,
             check_winding_and_intersections: true,

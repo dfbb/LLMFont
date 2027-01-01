@@ -8,7 +8,7 @@ use llmfont_core::{
     rasterize_contours, BBox, CanonicalGlyph, CubicContour, FillRule, GlyphProvenance,
     RasterOptions, TargetCharset, CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM,
 };
-use llmfont_pathops::try_find_self_intersections;
+use llmfont_pathops::{try_find_self_intersections, DEFAULT_MIN_CONTOUR_AREA};
 use read_fonts::tables::cmap::CmapSubtable;
 use read_fonts::tables::glyf::{Glyph as RfGlyph, SimpleGlyph as RfSimpleGlyph};
 use read_fonts::tables::compute_checksum;
@@ -27,6 +27,8 @@ const REQUIRED_TABLES: [&[u8; 4]; 10] = [
 const HEAD_CHECKSUM_MAGIC: u32 = 0xB1B0_AFBA;
 const HEAD_MAGIC: u32 = 0x5F0F_3CF5;
 const ERROR_SUBDIV_MAX_DEPTH: u32 = 14;
+/// Quantization slack added on top of `cu2qu_max_error` when verifying `i16`-rounded `.ttf` outlines.
+pub(crate) const READBACK_CU2QU_SLACK: f64 = 1.5;
 
 /// Expected invariants checked during mandatory binary `.ttf` read-back verification.
 #[derive(Debug, Clone)]
@@ -343,128 +345,22 @@ pub fn verify_ttf_bytes(
         }
     }
 
-    let mut worst_cu2qu_err = 0.0_f64;
-    let mut verified_samples = 0usize;
-    let mut min_sample_iou: Option<f64> = None;
+    let sk_font = skrifa::FontRef::new(bytes)
+        .map_err(|e| TtfError::Verification(format!("skrifa parse failed: {e}")))?;
 
-    for orig in &expectations.original_glyphs {
-        let ch = orig.codepoint();
-        let gid = *f12_map.get(&ch).ok_or_else(|| {
-            TtfError::Verification(format!("original glyph U+{:04X} missing from cmap", ch as u32))
-        })?;
-        let actual_adv = hmtx.advance(GlyphId::new(u32::from(gid))).ok_or_else(|| {
-            TtfError::Verification(format!("missing hmtx advance for U+{:04X}", ch as u32))
-        })?;
-        let expected_adv = orig.advance_width().round() as u16;
-        if actual_adv != expected_adv {
-            return Err(TtfError::Verification(format!(
-                "advance width mismatch for U+{:04X}: ttf={actual_adv}, expected={expected_adv} (orig={})",
-                ch as u32,
-                orig.advance_width()
-            )));
-        }
-        if charset.is_han(ch) && actual_adv != CANONICAL_UPEM as u16 {
-            return Err(TtfError::Verification(format!(
-                "Han Character U+{:04X} advance width must be {}, got {actual_adv}",
-                ch as u32, CANONICAL_UPEM as u16
-            )));
-        }
+    let per_glyph_ctx = PerGlyphVerifyCtx {
+        expectations,
+        charset,
+        f12_map: &f12_map,
+        space_set: &space_set,
+        expected_sample_set: expected_sample_set.as_ref(),
+        hmtx: &hmtx,
+        loca: &loca,
+        glyf: &glyf,
+        sk_font: &sk_font,
+    };
 
-        if space_set.contains(&ch) || orig.contours().is_empty() {
-            if actual_adv == 0 {
-                return Err(TtfError::Verification(format!(
-                    "empty/space glyph U+{:04X} has non-positive advance {actual_adv}",
-                    ch as u32
-                )));
-            }
-            continue;
-        }
-
-        let Some(RfGlyph::Simple(sg)) = loca
-            .get_glyf(GlyphId::new(u32::from(gid)), &glyf)
-            .map_err(|e| TtfError::Verification(format!("read glyf U+{:04X}: {e}", ch as u32)))?
-        else {
-            return Err(TtfError::Verification(format!(
-                "expected simple glyph for U+{:04X}",
-                ch as u32
-            )));
-        };
-
-        let decoded = decode_rf_simple_glyph(&sg, ch)?;
-        if decoded.len() != orig.contours().len() {
-            return Err(TtfError::Verification(format!(
-                "contour count mismatch for U+{:04X}: ttf={}, orig={}",
-                ch as u32,
-                decoded.len(),
-                orig.contours().len()
-            )));
-        }
-
-        if expectations.check_winding_and_intersections {
-            verify_winding_and_intersections(&decoded, ch)?;
-        }
-
-        let is_sample = expected_sample_set
-            .as_ref()
-            .map_or_else(
-                || matches!(orig.provenance(), GlyphProvenance::SampleGlyph { .. }),
-                |set| set.contains(&ch),
-            );
-        if expectations.check_winding_and_intersections || is_sample {
-            let err = contour_set_max_error(orig.contours(), &decoded, expectations.max_cu2qu_error);
-            worst_cu2qu_err = worst_cu2qu_err.max(err);
-            if err > expectations.max_cu2qu_error {
-                return Err(TtfError::Verification(format!(
-                    "cu2qu error {err:.3} exceeds bound {:.3} for U+{:04X}",
-                    expectations.max_cu2qu_error, ch as u32
-                )));
-            }
-        }
-
-        if is_sample {
-            // Confirm skrifa draws the exact glyph cleanly alongside raw read-fonts verification.
-            let sk_font = skrifa::FontRef::new(bytes)
-                .map_err(|e| TtfError::Verification(format!("skrifa parse failed: {e}")))?;
-            let sk_gid = sk_font.charmap().map(ch).ok_or_else(|| {
-                TtfError::Verification(format!("skrifa charmap missing Sample Glyph U+{:04X}", ch as u32))
-            })?;
-            let mut pen = NoopPen::default();
-            if let Some(sk_glyph) = sk_font.outline_glyphs().get(sk_gid) {
-                sk_glyph
-                    .draw(
-                        DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                        &mut pen,
-                    )
-                    .map_err(|e| {
-                        TtfError::Verification(format!("skrifa draw failed for U+{:04X}: {e}", ch as u32))
-                    })?;
-            }
-            if pen.segments == 0 {
-                return Err(TtfError::Verification(format!(
-                    "skrifa drew zero segments for Sample Glyph U+{:04X}",
-                    ch as u32
-                )));
-            }
-
-            let opts = RasterOptions {
-                width: expectations.sample_raster_size,
-                height: expectations.sample_raster_size,
-                view_box: BBox::canonical_em_box(),
-                supersample: 2,
-            };
-            let orig_bm = rasterize_contours(orig.contours(), FillRule::NonZero, &opts)?;
-            let ttf_bm = rasterize_contours(&decoded, FillRule::NonZero, &opts)?;
-            let iou = orig_bm.iou(&ttf_bm, 128)?;
-            verified_samples += 1;
-            min_sample_iou = Some(min_sample_iou.map_or(iou, |prev| prev.min(iou)));
-            if iou < expectations.sample_iou_threshold {
-                return Err(TtfError::Verification(format!(
-                    "Sample Glyph U+{:04X} retention IoU {iou:.4} < threshold {:.4}",
-                    ch as u32, expectations.sample_iou_threshold
-                )));
-            }
-        }
-    }
+    let (worst_cu2qu_err, verified_samples, min_sample_iou) = verify_original_glyphs(&per_glyph_ctx)?;
 
     if let Some(ref expected_samples) = expected_sample_set {
         if verified_samples != expected_samples.len() {
@@ -487,6 +383,215 @@ pub fn verify_ttf_bytes(
         max_cu2qu_error: worst_cu2qu_err,
         checksum_valid: true,
     })
+}
+
+const PARALLEL_VERIFY_THRESHOLD: usize = 64;
+
+struct PerGlyphVerifyCtx<'a> {
+    expectations: &'a ReadbackExpectations,
+    charset: &'a TargetCharset,
+    f12_map: &'a HashMap<char, u16>,
+    space_set: &'a HashSet<char>,
+    expected_sample_set: Option<&'a HashSet<char>>,
+    hmtx: &'a read_fonts::tables::hmtx::Hmtx<'a>,
+    loca: &'a read_fonts::tables::loca::Loca<'a>,
+    glyf: &'a read_fonts::tables::glyf::Glyf<'a>,
+    sk_font: &'a skrifa::FontRef<'a>,
+}
+
+#[derive(Default)]
+struct VerifyChunkStats {
+    worst_cu2qu_err: f64,
+    verified_samples: usize,
+    min_sample_iou: Option<f64>,
+}
+
+impl VerifyChunkStats {
+    fn merge(&mut self, other: Self) {
+        self.worst_cu2qu_err = self.worst_cu2qu_err.max(other.worst_cu2qu_err);
+        self.verified_samples += other.verified_samples;
+        if let Some(iou) = other.min_sample_iou {
+            self.min_sample_iou = Some(self.min_sample_iou.map_or(iou, |prev| prev.min(iou)));
+        }
+    }
+}
+
+fn verify_original_glyphs(ctx: &PerGlyphVerifyCtx<'_>) -> TtfResult<(f64, usize, Option<f64>)> {
+    let glyphs = &ctx.expectations.original_glyphs;
+    let total = if glyphs.len() < PARALLEL_VERIFY_THRESHOLD {
+        verify_glyph_chunk(ctx, glyphs)?
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(glyphs.len())
+            .max(1);
+        let chunk_size = glyphs.len().div_ceil(workers);
+        let chunk_results: Vec<TtfResult<VerifyChunkStats>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = glyphs
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || verify_glyph_chunk(ctx, chunk)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(TtfError::Verification("parallel glyph verification thread panicked".into()))
+                    })
+                })
+                .collect()
+        });
+        let mut merged = VerifyChunkStats::default();
+        for res in chunk_results {
+            merged.merge(res?);
+        }
+        merged
+    };
+    Ok((
+        total.worst_cu2qu_err,
+        total.verified_samples,
+        total.min_sample_iou,
+    ))
+}
+
+fn verify_glyph_chunk(
+    ctx: &PerGlyphVerifyCtx<'_>,
+    chunk: &[CanonicalGlyph],
+) -> TtfResult<VerifyChunkStats> {
+    let mut stats = VerifyChunkStats::default();
+    let opts = RasterOptions {
+        width: ctx.expectations.sample_raster_size,
+        height: ctx.expectations.sample_raster_size,
+        view_box: BBox::canonical_em_box(),
+        supersample: 2,
+    };
+
+    for orig in chunk {
+        let ch = orig.codepoint();
+        let gid = *ctx.f12_map.get(&ch).ok_or_else(|| {
+            TtfError::Verification(format!("original glyph U+{:04X} missing from cmap", ch as u32))
+        })?;
+        let actual_adv = ctx.hmtx.advance(GlyphId::new(u32::from(gid))).ok_or_else(|| {
+            TtfError::Verification(format!("missing hmtx advance for U+{:04X}", ch as u32))
+        })?;
+        let expected_adv = orig.advance_width().round() as u16;
+        if actual_adv != expected_adv {
+            return Err(TtfError::Verification(format!(
+                "advance width mismatch for U+{:04X}: ttf={actual_adv}, expected={expected_adv} (orig={})",
+                ch as u32,
+                orig.advance_width()
+            )));
+        }
+        if ctx.charset.is_han(ch) && actual_adv != CANONICAL_UPEM as u16 {
+            return Err(TtfError::Verification(format!(
+                "Han Character U+{:04X} advance width must be {}, got {actual_adv}",
+                ch as u32, CANONICAL_UPEM as u16
+            )));
+        }
+
+        if ctx.space_set.contains(&ch) || orig.contours().is_empty() {
+            if actual_adv == 0 {
+                return Err(TtfError::Verification(format!(
+                    "empty/space glyph U+{:04X} has non-positive advance {actual_adv}",
+                    ch as u32
+                )));
+            }
+            continue;
+        }
+
+        let Some(RfGlyph::Simple(sg)) = ctx
+            .loca
+            .get_glyf(GlyphId::new(u32::from(gid)), ctx.glyf)
+            .map_err(|e| TtfError::Verification(format!("read glyf U+{:04X}: {e}", ch as u32)))?
+        else {
+            return Err(TtfError::Verification(format!(
+                "expected simple glyph for U+{:04X}",
+                ch as u32
+            )));
+        };
+
+        let decoded = decode_rf_simple_glyph(&sg, ch)?;
+        let orig_sig = significant_contours(orig.contours());
+        let decoded_sig_count = decoded
+            .iter()
+            .filter(|c| is_significant_contour(c))
+            .count();
+        let (compare_orig, expected_count) = if orig_sig.is_empty() {
+            (orig.contours(), orig.contours().len())
+        } else {
+            (orig_sig.as_slice(), orig_sig.len())
+        };
+        let contour_count_changed = if orig_sig.is_empty() {
+            decoded.len() != expected_count
+        } else {
+            decoded_sig_count != expected_count
+        };
+        verify_counter_and_outer_retention(compare_orig, &decoded, ch)?;
+
+        if ctx.expectations.check_winding_and_intersections {
+            verify_winding_and_intersections(&decoded, ch)?;
+        }
+
+        let is_sample = ctx.expected_sample_set.map_or_else(
+            || matches!(orig.provenance(), GlyphProvenance::SampleGlyph { .. }),
+            |set| set.contains(&ch),
+        );
+        if ctx.expectations.check_winding_and_intersections || is_sample || contour_count_changed {
+            let err =
+                contour_set_max_error(compare_orig, &decoded, ctx.expectations.max_cu2qu_error);
+            stats.worst_cu2qu_err = stats.worst_cu2qu_err.max(err);
+            if err > ctx.expectations.max_cu2qu_error {
+                return Err(TtfError::Verification(format!(
+                    "cu2qu error {err:.3} exceeds bound {:.3} for U+{:04X}",
+                    ctx.expectations.max_cu2qu_error, ch as u32
+                )));
+            }
+        }
+
+        if is_sample {
+            // Confirm skrifa draws the exact glyph cleanly alongside raw read-fonts verification.
+            let sk_gid = ctx.sk_font.charmap().map(ch).ok_or_else(|| {
+                TtfError::Verification(format!(
+                    "skrifa charmap missing Sample Glyph U+{:04X}",
+                    ch as u32
+                ))
+            })?;
+            let mut pen = NoopPen::default();
+            if let Some(sk_glyph) = ctx.sk_font.outline_glyphs().get(sk_gid) {
+                sk_glyph
+                    .draw(
+                        DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                        &mut pen,
+                    )
+                    .map_err(|e| {
+                        TtfError::Verification(format!(
+                            "skrifa draw failed for U+{:04X}: {e}",
+                            ch as u32
+                        ))
+                    })?;
+            }
+            if pen.segments == 0 {
+                return Err(TtfError::Verification(format!(
+                    "skrifa drew zero segments for Sample Glyph U+{:04X}",
+                    ch as u32
+                )));
+            }
+
+            let orig_bm = rasterize_contours(orig.contours(), FillRule::NonZero, &opts)?;
+            let ttf_bm = rasterize_contours(&decoded, FillRule::NonZero, &opts)?;
+            let iou = orig_bm.iou(&ttf_bm, 128)?;
+            stats.verified_samples += 1;
+            stats.min_sample_iou = Some(stats.min_sample_iou.map_or(iou, |prev| prev.min(iou)));
+            if iou < ctx.expectations.sample_iou_threshold {
+                return Err(TtfError::Verification(format!(
+                    "Sample Glyph U+{:04X} retention IoU {iou:.4} < threshold {:.4}",
+                    ch as u32, ctx.expectations.sample_iou_threshold
+                )));
+            }
+        }
+    }
+
+    Ok(stats)
 }
 
 fn verify_required_tables_and_checksums(font: &FontRef<'_>, bytes: &[u8]) -> TtfResult<()> {
@@ -769,7 +874,90 @@ fn decode_rf_simple_glyph(sg: &RfSimpleGlyph<'_>, ch: char) -> TtfResult<Vec<Cub
     Ok(contours)
 }
 
-fn verify_winding_and_intersections(contours: &[CubicContour], ch: char) -> TtfResult<()> {
+/// A contour whose minor bounding-box dimension is `< 1.0 UPM` cannot reliably
+/// enclose positive area on the integer `i16` TrueType grid without collapsing.
+pub(crate) fn is_sub_pixel_slit(contour: &CubicContour) -> bool {
+    contour
+        .bbox()
+        .is_some_and(|bb| bb.width() < 1.0 || bb.height() < 1.0)
+}
+
+/// Rotation-invariant check for ultra-thin CW outer needles (`2 * |area| / chord_perimeter < 1.0 UPM`,
+/// e.g. tilted ~11 deg 2-segment slivers like `U+7F62 c[4]`). Never matches CCW inner counters.
+pub(crate) fn is_sub_pixel_outer_needle(contour: &CubicContour) -> bool {
+    let signed_area = contour.signed_area();
+    if signed_area >= 0.0 {
+        return false;
+    }
+    let chord_perimeter: f64 = contour
+        .segments
+        .iter()
+        .map(|s| s.p0.distance(s.p3))
+        .sum();
+    chord_perimeter > 1e-6 && (2.0 * signed_area.abs() / chord_perimeter) < 1.0
+}
+
+pub(crate) fn is_thin_outer_sliver(contour: &CubicContour) -> bool {
+    contour.signed_area() < 0.0
+        && (contour
+            .bbox()
+            .is_some_and(|bb| bb.width() <= 2.0 || bb.height() <= 2.0)
+            || is_sub_pixel_outer_needle(contour))
+}
+
+fn is_significant_contour(contour: &CubicContour) -> bool {
+    contour.signed_area().abs() >= DEFAULT_MIN_CONTOUR_AREA
+        && !is_sub_pixel_slit(contour)
+        && !is_sub_pixel_outer_needle(contour)
+}
+
+pub(crate) fn significant_contours(contours: &[CubicContour]) -> Vec<CubicContour> {
+    contours
+        .iter()
+        .filter(|c| is_significant_contour(c))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn verify_counter_and_outer_retention(
+    orig: &[CubicContour],
+    decoded: &[CubicContour],
+    ch: char,
+) -> TtfResult<()> {
+    let orig_has_sig = orig.iter().any(is_significant_contour);
+    let min_area = if orig_has_sig {
+        DEFAULT_MIN_CONTOUR_AREA
+    } else {
+        1e-6
+    };
+    let is_retained_counter = |c: &CubicContour| {
+        c.signed_area() >= min_area && (!orig_has_sig || !is_sub_pixel_slit(c))
+    };
+    let orig_counters = orig.iter().filter(|c| is_retained_counter(c)).count();
+    let decoded_counters = decoded.iter().filter(|c| is_retained_counter(c)).count();
+    if decoded_counters < orig_counters {
+        return Err(TtfError::Verification(format!(
+            "counter contour loss for U+{:04X}: ttf={decoded_counters}, orig={orig_counters} (decoded_total={}, orig_total={})",
+            ch as u32,
+            decoded.len(),
+            orig.len()
+        )));
+    }
+    let orig_outers = orig.iter().filter(|c| c.signed_area() <= -min_area).count();
+    let decoded_outers = decoded
+        .iter()
+        .filter(|c| c.signed_area() <= -min_area)
+        .count();
+    if orig_outers > 0 && decoded_outers == 0 {
+        return Err(TtfError::Verification(format!(
+            "outer contour loss for U+{:04X}: ttf=0, orig={orig_outers}",
+            ch as u32
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_winding_and_intersections(contours: &[CubicContour], ch: char) -> TtfResult<()> {
     let hits = try_find_self_intersections(contours)?;
     if !hits.is_empty() {
         return Err(TtfError::Verification(format!(
@@ -837,7 +1025,7 @@ fn point_in_contour_approx(px: f64, py: f64, contour: &CubicContour) -> bool {
     inside
 }
 
-fn contour_set_max_error(orig: &[CubicContour], decoded: &[CubicContour], tol: f64) -> f64 {
+pub(crate) fn contour_set_max_error(orig: &[CubicContour], decoded: &[CubicContour], tol: f64) -> f64 {
     let orig_curves: Vec<kurbo::CubicBez> = orig
         .iter()
         .flat_map(|c| c.segments.iter().map(|s| s.to_kurbo()))

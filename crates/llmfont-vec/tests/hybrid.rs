@@ -133,6 +133,11 @@ fn hybrid_skips_starvector_when_geometric_is_confident_and_high_iou() {
 }
 
 #[test]
+fn hybrid_default_escalation_min_iou_is_0_78() {
+    assert_eq!(HybridPolicyConfig::default().escalation_min_iou, 0.78);
+}
+
+#[test]
 fn hybrid_escalates_on_low_confidence_or_lost_counter_and_prefers_topology_over_raw_iou() {
     // Hollow square sample ('口'): 1 outer + 1 hole.
     let kou = make_sample(64, 64, true, |x, y| {

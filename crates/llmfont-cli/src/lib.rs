@@ -14,15 +14,15 @@ pub mod store;
 
 pub use assets::{
     prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle,
-    verify_and_load_noto_bundle, verify_offline_preflight, AssetFetcher, ModelPaths,
+    verify_and_load_noto_bundle, verify_offline_preflight_for_mode, AssetFetcher, ModelPaths,
     ModelPrepareReport, NotoPinManifest, NotoPinPackage, NotoPrepareReport, ReqwestFetcher,
     EXTENDED_VAE_ASSET_PREFIX, FLOWVECFONT_ASSET_ID, GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID,
     STARVECTOR_ASSET_ID,
 };
 pub use astra::{
-    build_codex_args, build_codex_prompt, validate_astra_model, BudgetedAstraGate,
-    CodexAstraConfig, CodexTransport, CodexTransportOutput, CodexTransportRequest,
-    MockCodexAdapter, SubprocessCodexAdapter, DEFAULT_ASTRA_MODEL,
+    build_codex_args, build_codex_prompt, validate_astra_model, AstraFallbackKind,
+    BudgetedAstraGate, CodexAstraConfig, CodexTransport, CodexTransportOutput,
+    CodexTransportRequest, MockCodexAdapter, SubprocessCodexAdapter, DEFAULT_ASTRA_MODEL,
 };
 pub use benchmark::{
     assert_no_leakage, build_style_split, compute_ssim, discover_five_style_splits, run_benchmark,

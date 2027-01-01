@@ -2,15 +2,16 @@
 //! extended `512`/`1024` VAE auto-loading, Stage 3 per-part `SequenceOverflow` fallback,
 //! and Tier-3 `RepairDirective` execution across `FlowVecFont-REF/XL` and opt-in `FontDiffuser`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use llmfont_core::{CanonicalGlyph, ReadOnlyFont, RepairDirective};
 use llmfont_kage::{
-    extract_skeleton, extract_skeleton_by_name, render_kage, ComponentNode, GlyphStandard,
-    GlyphWikiIndex, StructuralSkeleton,
+    extract_skeleton, extract_skeleton_by_name, is_bare_unicode_name, render_kage, ComponentNode,
+    GlyphStandard, GlyphWikiIndex, StructuralSkeleton,
 };
-use llmfont_mlx::{CheckpointArchive, SafetensorsAsset};
+use llmfont_mlx::{Array, CheckpointArchive, SafetensorsAsset};
 use llmfont_pathops::CleanupConfig;
 use serde::Deserialize;
 
@@ -21,7 +22,9 @@ use crate::fallback::{
     apply_resampling_directive, reassemble_from_components, render_calibrated_brush_fallback,
 };
 use crate::flow::{FlowConfig, FlowModel, SamplingConfig};
-use crate::pipeline::{FlowVecFontRefXl, GenerationRequest, MODEL_ID_REF_XL};
+use crate::pipeline::{
+    BatchGenerationItem, FlowVecFontRefXl, GenerationRequest, MODEL_ID_REF_XL,
+};
 use crate::references::{
     assemble_content_references, retrieve_style_references, ContentRefProviders, ContentRefSlot,
     ContentRefSource, ContentReferenceSet, SelectedStyleReference, StyleReferenceCandidate,
@@ -72,6 +75,9 @@ pub struct SynthesizerConditioning<'a> {
     pub glyphwiki_index: &'a GlyphWikiIndex,
     pub glyph_standard: GlyphStandard,
     pub style_pool: &'a [CanonicalGlyph],
+    /// Precomputed candidate skeletons avoiding repeated `extract_skeleton` across Missing Glyphs.
+    /// When empty, `resolve_conditioning` falls back to expanding `style_pool`.
+    pub style_candidates: &'a [StyleReferenceCandidate],
     pub providers: &'a ContentRefProviders<'a>,
     pub seed: u64,
     pub sampling: SamplingConfig,
@@ -92,7 +98,23 @@ pub struct SynthesisOutcome {
 pub trait MissingGlyphSynthesizer {
     fn model_name(&self) -> &'static str;
     fn active_max_len(&self) -> usize;
+    /// Optional pre-encoding and overflow screening of **Style Reference** candidates.
+    /// Returns the subset safe to feed into both Tier-1 generation and Stage 3 subcomponents.
+    fn precache_style_candidates(
+        &mut self,
+        candidates: &[StyleReferenceCandidate],
+        _compression: &CompressionConfig,
+    ) -> Vec<StyleReferenceCandidate> {
+        candidates.to_vec()
+    }
     fn synthesize(&mut self, req: &SynthesizerConditioning<'_>) -> GenResult<SynthesisOutcome>;
+    /// Synthesize a Tier-1 micro-batch of **Missing Glyphs** (default falls back to serial calls).
+    fn synthesize_batch(
+        &mut self,
+        reqs: &[SynthesizerConditioning<'_>],
+    ) -> Vec<GenResult<SynthesisOutcome>> {
+        reqs.iter().map(|r| self.synthesize(r)).collect()
+    }
     fn execute_repair(
         &mut self,
         req: &SynthesizerConditioning<'_>,
@@ -169,7 +191,7 @@ where
     })?;
     let mut used_japan_fallback = skeleton_uses_japan_fallback(skel);
 
-    if skel.has_reliable_decomposition && !skel.component_tree.is_empty() {
+    if skel.can_reassemble_components() && !skel.component_tree.is_empty() {
         let mut child_jp = false;
         let assembled = reassemble_per_part(req, skel, &mut child_jp, &mut synthesize_part);
         if let Ok(glyph) = assembled {
@@ -226,54 +248,124 @@ fn skeleton_uses_japan_fallback(skel: &StructuralSkeleton) -> bool {
 }
 
 fn parse_component_codepoint(name: &str) -> Option<char> {
-    let base = name.split('-').next()?;
-    let hex = base.strip_prefix('u')?;
-    let val = u32::from_str_radix(hex, 16).ok()?;
-    char::from_u32(val)
+    let without_pin = name.split_once('@').map_or(name, |(base, _)| base);
+    let mut parts = without_pin.split('-');
+    let base = parts.next()?;
+    if !is_bare_unicode_name(base) {
+        return None;
+    }
+    let val = u32::from_str_radix(&base[1..], 16).ok()?;
+    // Exclude Ideographic Description Characters (U+2FF0..=U+2FFF) and non-Han scalars.
+    if (0x2FF0..=0x2FFF).contains(&val) {
+        return None;
+    }
+    let ch = char::from_u32(val)?;
+    if !llmfont_core::TargetCharset::standard_cached().is_han(ch) {
+        return None;
+    }
+    // Allow at most ONE pure regional-source suffix (`g|t|j|k|h|v|kp|us`). Reject compound IDS
+    // names and positional/deformed radical suffixes (`-01`, `-g04`, `-jv`) so they route to `render_kage`.
+    match (parts.next(), parts.next()) {
+        (None, None) => Some(ch),
+        (Some("g" | "t" | "j" | "k" | "h" | "v" | "kp" | "us"), None) => Some(ch),
+        _ => None,
+    }
 }
 
+#[cfg(feature = "fontdiffuser")]
 fn resolve_conditioning(
     req: &SynthesizerConditioning<'_>,
 ) -> GenResult<([SelectedStyleReference; NUM_REFERENCES], ContentReferenceSet, bool)> {
-    if req.style_pool.len() < NUM_REFERENCES {
-        return Err(GenError::InsufficientStyleReferences {
-            available: req.style_pool.len(),
-            required: NUM_REFERENCES,
-        });
-    }
+    resolve_conditioning_with_glyph_filter(req, |_| true)
+}
 
-    let style_refs = if let Some(target_skel) = req.skeleton {
-        let candidates: Vec<StyleReferenceCandidate> = req
-            .style_pool
-            .iter()
-            .filter_map(|g| {
-                let ch = g.codepoint();
-                extract_skeleton(
-                    req.glyphwiki_index,
-                    ch,
-                    req.glyph_standard,
-                    req.providers.kage_limits,
-                )
-                .ok()
-                .map(|skeleton| StyleReferenceCandidate {
-                    codepoint: ch,
-                    glyph: g.clone(),
-                    skeleton,
-                })
-            })
-            .collect();
-        if candidates.len() >= NUM_REFERENCES {
-            retrieve_style_references(target_skel, req.codepoint, &candidates)?
+fn resolve_conditioning_with_glyph_filter<F>(
+    req: &SynthesizerConditioning<'_>,
+    mut allow_candidate: F,
+) -> GenResult<([SelectedStyleReference; NUM_REFERENCES], ContentReferenceSet, bool)>
+where
+    F: FnMut(&CanonicalGlyph) -> bool,
+{
+    let style_refs = if !req.style_candidates.is_empty() {
+        let filtered_refs: Vec<StyleReferenceCandidate>;
+        let pool_slice = if req.style_candidates.iter().all(|c| allow_candidate(&c.glyph)) {
+            req.style_candidates
         } else {
-            default_style_refs(req.style_pool)
+            filtered_refs = req
+                .style_candidates
+                .iter()
+                .filter(|c| allow_candidate(&c.glyph))
+                .cloned()
+                .collect();
+            filtered_refs.as_slice()
+        };
+        if pool_slice.len() < NUM_REFERENCES {
+            return Err(GenError::InsufficientStyleReferences {
+                available: pool_slice.len(),
+                required: NUM_REFERENCES,
+            });
+        }
+        if let Some(target_skel) = req.skeleton {
+            retrieve_style_references(target_skel, req.codepoint, pool_slice)?
+        } else {
+            default_style_refs_from_candidates(pool_slice)
         }
     } else {
-        default_style_refs(req.style_pool)
+        let filtered_glyphs: Vec<CanonicalGlyph> = req
+            .style_pool
+            .iter()
+            .filter(|g| allow_candidate(g))
+            .cloned()
+            .collect();
+        if filtered_glyphs.len() < NUM_REFERENCES {
+            return Err(GenError::InsufficientStyleReferences {
+                available: filtered_glyphs.len(),
+                required: NUM_REFERENCES,
+            });
+        }
+        if let Some(target_skel) = req.skeleton {
+            let candidates: Vec<StyleReferenceCandidate> = filtered_glyphs
+                .iter()
+                .filter_map(|g| {
+                    let ch = g.codepoint();
+                    extract_skeleton(
+                        req.glyphwiki_index,
+                        ch,
+                        req.glyph_standard,
+                        req.providers.kage_limits,
+                    )
+                    .ok()
+                    .map(|skeleton| StyleReferenceCandidate {
+                        codepoint: ch,
+                        glyph: g.clone(),
+                        skeleton,
+                    })
+                })
+                .collect();
+            if candidates.len() >= NUM_REFERENCES {
+                retrieve_style_references(target_skel, req.codepoint, &candidates)?
+            } else {
+                default_style_refs(&filtered_glyphs)
+            }
+        } else {
+            default_style_refs(&filtered_glyphs)
+        }
     };
 
     let content_refs = assemble_content_references(req.codepoint, req.providers)?;
     let used_japan_fallback = req.skeleton.is_some_and(skeleton_uses_japan_fallback);
     Ok((style_refs, content_refs, used_japan_fallback))
+}
+
+fn default_style_refs_from_candidates(
+    pool: &[StyleReferenceCandidate],
+) -> [SelectedStyleReference; NUM_REFERENCES] {
+    std::array::from_fn(|i| SelectedStyleReference {
+        codepoint: pool[i].codepoint,
+        glyph: pool[i].glyph.clone(),
+        score: 0.0,
+        rank: i,
+    })
 }
 
 fn default_style_refs(pool: &[CanonicalGlyph]) -> [SelectedStyleReference; NUM_REFERENCES] {
@@ -292,10 +384,16 @@ fn is_checkpoint_path(path: &Path) -> bool {
     )
 }
 
+type StyleMuCacheEntry = (Array, bool, usize);
+
 /// Production [`MissingGlyphSynthesizer`] backed by `FlowVecFont-REF/XL` with automatic
-/// promoted `512`/`1024` extended VAE loading and Stage 3 per-part fallback.
+/// promoted `512`/`1024` extended VAE loading, pre-encoded style VAE `mu` caching,
+/// Tier-1 micro-batching, and Stage 3 per-part fallback.
 pub struct FlowVecFontSynthesizer {
     model: FlowVecFontRefXl,
+    /// Cached per-`(codepoint, outline_signature)` VAE `(mu [1, T, C], compressed, raw_token_len)`;
+    /// `None` marks uncompressible overflowing Sample Glyphs excluded before Tier-1 & Stage 3.
+    style_mu_cache: BTreeMap<(char, u64), Option<StyleMuCacheEntry>>,
 }
 
 impl FlowVecFontSynthesizer {
@@ -330,16 +428,202 @@ impl FlowVecFontSynthesizer {
                 cleanup_config,
             )?
         };
-        Ok(Self { model })
+        Ok(Self {
+            model,
+            style_mu_cache: BTreeMap::new(),
+        })
     }
 
     pub fn from_model(model: FlowVecFontRefXl) -> Self {
-        Self { model }
+        Self {
+            model,
+            style_mu_cache: BTreeMap::new(),
+        }
     }
 
     pub fn model(&self) -> &FlowVecFontRefXl {
         &self.model
     }
+
+    fn ensure_style_mu(
+        &mut self,
+        glyph: &CanonicalGlyph,
+        comp_cfg: &CompressionConfig,
+    ) -> GenResult<Option<(Array, bool, usize)>> {
+        let key = style_cache_key(glyph);
+        if let Some(cached) = self.style_mu_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        match self.model.encode_style_glyph_mu(glyph, comp_cfg) {
+            Ok(entry) => {
+                self.style_mu_cache.insert(key, Some(entry.clone()));
+                Ok(Some(entry))
+            }
+            Err(GenError::SequenceOverflow { .. }) => {
+                self.style_mu_cache.insert(key, None);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn stack_style_mu(
+        &mut self,
+        style_refs: &[SelectedStyleReference; NUM_REFERENCES],
+        comp_cfg: &CompressionConfig,
+    ) -> GenResult<(Array, bool, [usize; NUM_REFERENCES])> {
+        let mut mus = Vec::with_capacity(NUM_REFERENCES);
+        let mut raw_lens = [0usize; NUM_REFERENCES];
+        let mut compressed_any = false;
+        for (i, r) in style_refs.iter().enumerate() {
+            let Some((mu, compressed, raw_len)) = self.ensure_style_mu(&r.glyph, comp_cfg)? else {
+                return Err(GenError::SequenceOverflow {
+                    role: "style_ref",
+                    raw_len: self.model.codec_config().max_len + 1,
+                    max_len: self.model.codec_config().max_len,
+                });
+            };
+            compressed_any |= compressed;
+            raw_lens[i] = raw_len;
+            mus.push(mu);
+        }
+        let c = self.model.vae().config().latent_dim;
+        let t = self.model.vae().config().num_latent_tokens;
+        let stacked = Array::concatenate(&mus, 0)?.reshape(&[1, NUM_REFERENCES, t, c])?;
+        Ok((stacked, compressed_any, raw_lens))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_screened_conditioning(
+        &mut self,
+        req: &SynthesizerConditioning<'_>,
+    ) -> GenResult<(
+        [SelectedStyleReference; NUM_REFERENCES],
+        ContentReferenceSet,
+        bool,
+        Array,
+        bool,
+        [usize; NUM_REFERENCES],
+    )> {
+        // Pre-screen any uncached candidate once so overflowing style_refs never enter Tier-1 or Stage 3.
+        if !req.style_candidates.is_empty() {
+            for cand in req.style_candidates {
+                let key = style_cache_key(&cand.glyph);
+                if !self.style_mu_cache.contains_key(&key) {
+                    let _ = self.ensure_style_mu(&cand.glyph, req.compression)?;
+                }
+            }
+        } else {
+            for g in req.style_pool {
+                let key = style_cache_key(g);
+                if !self.style_mu_cache.contains_key(&key) {
+                    let _ = self.ensure_style_mu(g, req.compression)?;
+                }
+            }
+        }
+
+        let cache_ref = &self.style_mu_cache;
+        let (style_refs, content_refs, used_jp) =
+            resolve_conditioning_with_glyph_filter(req, |g| {
+                cache_ref
+                    .get(&style_cache_key(g))
+                    .is_none_or(Option::is_some)
+            })?;
+        let (style_mu, compressed_style, style_raw_lens) =
+            self.stack_style_mu(&style_refs, req.compression)?;
+        Ok((
+            style_refs,
+            content_refs,
+            used_jp,
+            style_mu,
+            compressed_style,
+            style_raw_lens,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_with_stage3(
+        &self,
+        req: &SynthesizerConditioning<'_>,
+        style_refs: [SelectedStyleReference; NUM_REFERENCES],
+        content_refs: ContentReferenceSet,
+        used_jp: bool,
+        style_mu: &Array,
+        compressed_style: bool,
+        style_raw_lens: [usize; NUM_REFERENCES],
+        gen_res: GenResult<crate::pipeline::GenerationOutcome>,
+    ) -> GenResult<SynthesisOutcome> {
+        match gen_res {
+            Ok(outcome) => Ok(SynthesisOutcome {
+                glyph: outcome.glyph,
+                used_stage3_fallback: false,
+                used_japan_fallback: used_jp,
+                style_refs,
+                content_refs,
+            }),
+            Err(GenError::SequenceOverflow { .. }) => {
+                let sampling = SamplingConfig {
+                    seed: req.seed,
+                    ..req.sampling
+                };
+                let (glyph, fb_jp) =
+                    stage3_overflow_fallback(req, |comp_cp, _child_skel, child_refs, child_seed| {
+                        let comp_sampling = SamplingConfig {
+                            seed: child_seed,
+                            ..sampling
+                        };
+                        let item = BatchGenerationItem {
+                            codepoint: comp_cp,
+                            seed: child_seed,
+                            style_refs: &style_refs,
+                            style_mu,
+                            style_raw_lens,
+                            compressed_style_ref: compressed_style,
+                            content_refs: child_refs,
+                            repair_round: 0,
+                        };
+                        self.model
+                            .generate_with_style_mu(&item, &comp_sampling, req.compression)
+                            .map(|o| o.glyph)
+                    })?;
+                Ok(SynthesisOutcome {
+                    glyph,
+                    used_stage3_fallback: true,
+                    used_japan_fallback: used_jp || fb_jp,
+                    style_refs,
+                    content_refs,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn style_cache_key(glyph: &CanonicalGlyph) -> (char, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, glyph.contours().len() as u64);
+    for c in glyph.contours() {
+        mix(&mut h, c.segments.len() as u64);
+        if let Some(first) = c.segments.first() {
+            mix(&mut h, first.p0.x.to_bits());
+            mix(&mut h, first.p0.y.to_bits());
+        }
+        if let Some(last) = c.segments.last() {
+            mix(&mut h, last.p3.x.to_bits());
+            mix(&mut h, last.p3.y.to_bits());
+        }
+    }
+    if let Some(bb) = glyph.bbox() {
+        mix(&mut h, bb.min_x.to_bits());
+        mix(&mut h, bb.min_y.to_bits());
+        mix(&mut h, bb.max_x.to_bits());
+        mix(&mut h, bb.max_y.to_bits());
+    }
+    (glyph.codepoint(), h)
 }
 
 fn build_ref_xl_model(
@@ -391,58 +675,152 @@ impl MissingGlyphSynthesizer for FlowVecFontSynthesizer {
         self.model.codec_config().max_len
     }
 
+    fn precache_style_candidates(
+        &mut self,
+        candidates: &[StyleReferenceCandidate],
+        compression: &CompressionConfig,
+    ) -> Vec<StyleReferenceCandidate> {
+        let mut usable = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            if let Ok(Some(_)) = self.ensure_style_mu(&cand.glyph, compression) {
+                usable.push(cand.clone());
+            }
+        }
+        usable
+    }
+
     fn synthesize(&mut self, req: &SynthesizerConditioning<'_>) -> GenResult<SynthesisOutcome> {
-        let (style_refs, content_refs, mut used_japan_fallback) = resolve_conditioning(req)?;
+        let (style_refs, content_refs, used_jp, style_mu, compressed_style, style_raw_lens) =
+            self.resolve_screened_conditioning(req)?;
         let sampling = SamplingConfig {
             seed: req.seed,
             ..req.sampling
         };
-        let gen_req = GenerationRequest {
+        let item = BatchGenerationItem {
             codepoint: req.codepoint,
+            seed: req.seed,
             style_refs: &style_refs,
+            style_mu: &style_mu,
+            style_raw_lens,
+            compressed_style_ref: compressed_style,
             content_refs: &content_refs,
-            sampling,
             repair_round: 0,
-            compression: *req.compression,
         };
+        let gen_res = self
+            .model
+            .generate_with_style_mu(&item, &sampling, req.compression);
+        self.finish_with_stage3(
+            req,
+            style_refs,
+            content_refs,
+            used_jp,
+            &style_mu,
+            compressed_style,
+            style_raw_lens,
+            gen_res,
+        )
+    }
 
-        match self.model.generate(&gen_req) {
-            Ok(outcome) => Ok(SynthesisOutcome {
-                glyph: outcome.glyph,
-                used_stage3_fallback: false,
-                used_japan_fallback,
-                style_refs,
-                content_refs,
-            }),
-            Err(GenError::SequenceOverflow { .. }) => {
-                let (glyph, fb_jp) =
-                    stage3_overflow_fallback(req, |comp_cp, _child_skel, child_refs, child_seed| {
-                        let comp_sampling = SamplingConfig {
-                            seed: child_seed,
-                            ..sampling
-                        };
-                        self.model
-                            .generate(&GenerationRequest {
-                                codepoint: comp_cp,
-                                style_refs: &style_refs,
-                                content_refs: child_refs,
-                                sampling: comp_sampling,
-                                repair_round: 0,
-                                compression: *req.compression,
-                            })
-                            .map(|o| o.glyph)
-                    })?;
-                used_japan_fallback |= fb_jp;
-                Ok(SynthesisOutcome {
-                    glyph,
-                    used_stage3_fallback: true,
-                    used_japan_fallback,
-                    style_refs,
-                    content_refs,
-                })
-            }
-            Err(err) => Err(err),
+    fn synthesize_batch(
+        &mut self,
+        reqs: &[SynthesizerConditioning<'_>],
+    ) -> Vec<GenResult<SynthesisOutcome>> {
+        if reqs.is_empty() {
+            return Vec::new();
         }
+        if reqs.len() == 1 {
+            return vec![self.synthesize(&reqs[0])];
+        }
+
+        let mut results: Vec<Option<GenResult<SynthesisOutcome>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        struct Prepared {
+            idx: usize,
+            style_refs: [SelectedStyleReference; NUM_REFERENCES],
+            content_refs: ContentReferenceSet,
+            used_jp: bool,
+            style_mu: Array,
+            compressed_style: bool,
+            style_raw_lens: [usize; NUM_REFERENCES],
+        }
+        let mut prepared = Vec::with_capacity(reqs.len());
+        for (idx, req) in reqs.iter().enumerate() {
+            match self.resolve_screened_conditioning(req) {
+                Ok((style_refs, content_refs, used_jp, style_mu, compressed_style, style_raw_lens)) => {
+                    prepared.push(Prepared {
+                        idx,
+                        style_refs,
+                        content_refs,
+                        used_jp,
+                        style_mu,
+                        compressed_style,
+                        style_raw_lens,
+                    });
+                }
+                Err(err) => results[idx] = Some(Err(err)),
+            }
+        }
+
+        // Group strictly by (num_inference_steps, guidance_scale, compression) so one request's
+        // sampling or compression configuration never overwrites a sibling's configuration.
+        let mut groups: Vec<(usize, u32, CompressionConfig, Vec<Prepared>)> = Vec::new();
+        for p in prepared {
+            let r = &reqs[p.idx];
+            let steps = r.sampling.num_inference_steps;
+            let cfg_bits = r.sampling.guidance_scale.to_bits();
+            let comp = *r.compression;
+            if let Some((_, _, _, bucket)) = groups
+                .iter_mut()
+                .find(|(s, c, k, _)| *s == steps && *c == cfg_bits && *k == comp)
+            {
+                bucket.push(p);
+            } else {
+                groups.push((steps, cfg_bits, comp, vec![p]));
+            }
+        }
+
+        for (steps, cfg_bits, comp_cfg, group) in groups {
+            let batch_sampling = SamplingConfig {
+                num_inference_steps: steps,
+                guidance_scale: f32::from_bits(cfg_bits),
+                seed: reqs[group[0].idx].seed,
+            };
+            let batch_items: Vec<BatchGenerationItem<'_>> = group
+                .iter()
+                .map(|p| BatchGenerationItem {
+                    codepoint: reqs[p.idx].codepoint,
+                    seed: reqs[p.idx].seed,
+                    style_refs: &p.style_refs,
+                    style_mu: &p.style_mu,
+                    style_raw_lens: p.style_raw_lens,
+                    compressed_style_ref: p.compressed_style,
+                    content_refs: &p.content_refs,
+                    repair_round: 0,
+                })
+                .collect();
+            let batch_outs = self
+                .model
+                .generate_batch_with_style_mu(&batch_items, &batch_sampling, &comp_cfg);
+
+            for (p, out_res) in group.into_iter().zip(batch_outs) {
+                let req = &reqs[p.idx];
+                results[p.idx] = Some(self.finish_with_stage3(
+                    req,
+                    p.style_refs,
+                    p.content_refs,
+                    p.used_jp,
+                    &p.style_mu,
+                    p.compressed_style,
+                    p.style_raw_lens,
+                    out_res,
+                ));
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.expect("every batch slot populated"))
+            .collect()
     }
 
     fn execute_repair(

@@ -31,3 +31,12 @@ impl WorkspaceLock {
         }
     }
 }
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // Explicitly release the BSD `flock` on the shared open file description immediately
+        // on drop so a concurrent `fork()`/`exec()` window in another thread cannot hold the
+        // advisory lock past `drop(session)` on macOS.
+        let _ = self._file.unlock();
+    }
+}

@@ -56,6 +56,14 @@ fn real_starvector_8b_tokenizer_config_and_sharded_embedding_pass_mf03_contract(
     assert_eq!(tagged_ids[0], EXPECTED_SVG_START_TOKEN_ID);
     assert_eq!(*tagged_ids.last().unwrap(), EXPECTED_SVG_END_TOKEN_ID);
     assert_eq!(tok.decode(&tagged_ids, true).unwrap(), prompt);
+
+    // Incremental token-by-token byte decoding matches full decode byte-for-byte.
+    let mut inc_bytes = Vec::new();
+    for &id in &tagged_ids {
+        tok.push_decoded_token_bytes(id, true, &mut inc_bytes)
+            .expect("incremental decode");
+    }
+    assert_eq!(String::from_utf8_lossy(&inc_bytes), prompt);
 }
 
 #[test]

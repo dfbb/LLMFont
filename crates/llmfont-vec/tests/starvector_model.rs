@@ -1,6 +1,10 @@
-use llmfont_core::GrayBitmap;
+use llmfont_core::{GlyphProvenance, GrayBitmap};
 use llmfont_img::{NormalizedSampleImage, PreprocessDiagnostics};
-use llmfont_vec::{parse_starvector_svg, preprocess_sample_for_siglip, VecError};
+use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
+use llmfont_vec::{
+    apply_repetition_penalty, has_degenerate_ngram_loop, parse_starvector_svg,
+    preprocess_sample_for_siglip, StarVectorGenConfig, VecError,
+};
 
 fn make_sample(w: u32, h: u32, draw: impl Fn(u32, u32) -> u8) -> NormalizedSampleImage {
     let mut mask = GrayBitmap::new(w, h).unwrap();
@@ -79,8 +83,6 @@ fn parse_starvector_svg_accepts_closed_subset_and_rejects_malformed_or_truncated
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path d=\"M 10 10 L 90 10 L 90 90\"/></svg>",
         // External resource reference.
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><image href=\"https://evil.example/x.png\"/></svg>",
-        // Unsupported element (<circle>).
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"20\"/></svg>",
         // DTD declaration.
         "<!DOCTYPE svg SYSTEM \"x\"><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path d=\"M 0 0 L 1 0 L 1 1 Z\"/></svg>",
     ];
@@ -91,6 +93,83 @@ fn parse_starvector_svg_accepts_closed_subset_and_rejects_malformed_or_truncated
             "expected VectorizationFailed for {bad:?}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn starvector_gen_config_defaults_to_4096_and_generative_svg_cleans_to_canonical_glyph() {
+    assert_eq!(StarVectorGenConfig::default().max_new_tokens, 4096);
+    assert!((StarVectorGenConfig::default().repetition_penalty - 1.10).abs() < 1e-6);
+
+    // Trailing output after the first </svg> is sliced cleanly instead of rejected.
+    let with_trailing = "<svg-start><svg width=\"100\" height=\"100\"><path d=\"M 10 10 L 90 10 L 90 90 L 10 90 Z\"/></svg> trailing garbage </svg>";
+    let sliced = parse_starvector_svg(with_trailing, '口').expect("slice at first </svg>");
+    assert_eq!(sliced.contours.len(), 1);
+
+    // HF repetition penalty divides positive logits, multiplies negative logits, and skips exempt ids.
+    let mut logits = vec![2.2f32, -2.0, 5.0, 3.0];
+    apply_repetition_penalty(&mut logits, &[0, 1, 2], 1.10, &[2]);
+    assert!((logits[0] - 2.0).abs() < 1e-5);
+    assert!((logits[1] - (-2.2)).abs() < 1e-5);
+    assert!((logits[2] - 5.0).abs() < 1e-5, "exempt stop token must not be penalized");
+    assert!((logits[3] - 3.0).abs() < 1e-5);
+
+    // Degenerate n-gram loop guard catches repeated coordinate loops without tripping on short valid output.
+    assert!(!has_degenerate_ngram_loop(&[1, 2, 3, 4, 1, 2, 3, 4]));
+    let loop_1 = vec![7u32; 24];
+    assert!(has_degenerate_ngram_loop(&loop_1));
+    let loop_4: Vec<u32> = [10u32, 20, 30, 40].repeat(4);
+    assert!(has_degenerate_ngram_loop(&loop_4));
+
+    // No viewBox (width/height only), overlapping <path> strokes forming '十', plus <circle>.
+    let raw = "<svg-start><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"256\" height=\"256\">\
+        <path fill=\"#000000\" d=\"M 40 110 L 216 110 L 216 146 L 40 146 Z\"/>\
+        <path fill=\"#000000\" d=\"M 110 40 L 146 40 L 146 216 L 110 216 Z\"/>\
+        <circle cx=\"190\" cy=\"190\" r=\"16\"/>\
+        </svg><svg-end><|endoftext|>";
+    let outline = parse_starvector_svg(raw, '十').expect("generative StarVector SVG should parse");
+    assert_eq!(outline.codepoint, Some('十'));
+    assert_eq!(outline.contours.len(), 3);
+
+    let glyph = cleanup_outline(
+        &outline,
+        GlyphProvenance::SampleGlyph {
+            source_id: "sv/test".into(),
+            rank: 0,
+        },
+        MetricsPolicy::HanCentered1000,
+        &CleanupConfig::default(),
+    )
+    .expect("cleanup_outline should union overlapping StarVector paths into a CanonicalGlyph");
+    assert!(glyph.bbox().is_some_and(|b| b.is_finite()));
+    assert!(!glyph.contours().is_empty());
+    assert_eq!(
+        llmfont_pathops::find_self_intersections(glyph.contours()).len(),
+        0
+    );
+
+    // Opposite-winding crossing paths must union solidly (no transparent hole at intersection).
+    let cross_raw = "<svg width=\"100\" height=\"100\">\
+        <path fill=\"black\" d=\"M 10 40 L 90 40 L 90 60 L 10 60 Z\"/>\
+        <path fill=\"black\" d=\"M 40 10 L 40 90 L 60 90 L 60 10 Z\"/>\
+        </svg>";
+    let cross_outline = parse_starvector_svg(cross_raw, '十').expect("parse opposite-winding cross");
+    let cross_glyph = cleanup_outline(
+        &cross_outline,
+        GlyphProvenance::SampleGlyph {
+            source_id: "sv/cross".into(),
+            rank: 0,
+        },
+        MetricsPolicy::HanCentered1000,
+        &CleanupConfig::default(),
+    )
+    .expect("cleanup opposite-winding cross");
+    assert_eq!(cross_glyph.contours().len(), 1, "cross must union into one outer contour without hole");
+    let raster = llmfont_core::rasterize_glyph(
+        &cross_glyph,
+        &llmfont_core::RasterOptions::new(64, 64),
+    )
+    .expect("rasterize cross");
+    assert!(raster.get(32, 32) >= 200, "crossing center must stay solid ink, got {}", raster.get(32, 32));
 }
 
 #[test]

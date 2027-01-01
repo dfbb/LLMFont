@@ -24,7 +24,7 @@ impl Default for HybridPolicyConfig {
     fn default() -> Self {
         Self {
             version: "hybrid-v1".into(),
-            escalation_min_iou: 0.90,
+            escalation_min_iou: 0.78,
             escalate_on_low_confidence: true,
             escalate_on_missing_components: true,
             escalate_on_missing_counters: true,

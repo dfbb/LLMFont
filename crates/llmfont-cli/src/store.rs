@@ -297,6 +297,16 @@ pub struct AssetRecord {
     pub metadata_json: Option<String>,
 }
 
+/// One extracted Stage 1 sample result staged for single-transaction batch commit.
+#[derive(Debug)]
+pub struct SampleOutcomeCommit {
+    pub ch: char,
+    pub sample_key: String,
+    pub outcome: llmfont_vec::SampleExtractionOutcome,
+    pub winning_score: Option<f64>,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub total_han: usize,
@@ -692,6 +702,141 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Persist sample audit warnings for multiple Sample Glyphs in one atomic transaction.
+    pub fn persist_sample_warnings_batch(&mut self, items: &[(char, Vec<String>)]) -> CliResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        let now = now_unix();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (ch, warnings) in items {
+            let json = if warnings.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(warnings)?)
+            };
+            tx.execute(
+                "UPDATE glyph_checkpoints SET warnings_json = ?1, updated_at = ?2 WHERE codepoint = ?3",
+                params![json, now, *ch as u32],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commit a batch of Stage 1 extraction outcomes atomically: writes content-addressed
+    /// glyph artifacts to disk first, then commits all SQLite state transitions in ONE transaction.
+    pub fn commit_sample_outcomes_batch(
+        &mut self,
+        cache: &ContentAddressedCache,
+        items: &[SampleOutcomeCommit],
+    ) -> CliResult<Vec<(char, Option<CanonicalGlyph>)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_writable()?;
+
+        // Persist content-addressed blobs outside the SQLite write transaction.
+        let mut staged: Vec<Option<(String, usize, String)>> = Vec::with_capacity(items.len());
+        for item in items {
+            match &item.outcome {
+                llmfont_vec::SampleExtractionOutcome::Accepted(sample) => {
+                    let bytes = serde_json::to_vec(&sample.glyph)?;
+                    let digest = cache.put_bytes(&bytes)?;
+                    let prov_json = serde_json::to_string(sample.glyph.provenance())?;
+                    staged.push(Some((digest, bytes.len(), prov_json)));
+                }
+                llmfont_vec::SampleExtractionOutcome::FallbackToMissing { .. } => {
+                    staged.push(None);
+                }
+            }
+        }
+
+        let now = now_unix();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Vec::with_capacity(items.len());
+        for (item, blob) in items.iter().zip(staged) {
+            let cp = item.ch as u32;
+            let (path_str, from_str): (String, String) = tx
+                .query_row(
+                    "SELECT path, stage FROM glyph_checkpoints WHERE codepoint = ?1",
+                    params![cp],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| CliError::Input(format!("glyph U+{cp:04X} not initialized")))?;
+            let path = GlyphPath::from_db(&path_str)?;
+            let from = GlyphStage::from_db(&from_str)?;
+            if !is_valid_transition(path, from, GlyphStage::SampleExtracted) {
+                return Err(CliError::InvalidTransition {
+                    codepoint: cp,
+                    path,
+                    from,
+                    to: GlyphStage::SampleExtracted,
+                });
+            }
+            let terminal_stage = match &item.outcome {
+                llmfont_vec::SampleExtractionOutcome::Accepted(_) => GlyphStage::Accepted,
+                llmfont_vec::SampleExtractionOutcome::FallbackToMissing { .. } => {
+                    GlyphStage::FallbackToMissing
+                }
+            };
+            if !is_valid_transition(path, GlyphStage::SampleExtracted, terminal_stage) {
+                return Err(CliError::InvalidTransition {
+                    codepoint: cp,
+                    path,
+                    from: GlyphStage::SampleExtracted,
+                    to: terminal_stage,
+                });
+            }
+            match (&item.outcome, blob) {
+                (llmfont_vec::SampleExtractionOutcome::Accepted(sample), Some((digest, byte_len, prov_json))) => {
+                    tx.execute(
+                        "INSERT INTO cache_entries (cache_key, object_hash, kind, byte_len, created_at)
+                         VALUES (?1, ?2, 'canonical_glyph', ?3, ?4)
+                         ON CONFLICT(cache_key) DO UPDATE SET object_hash = excluded.object_hash, byte_len = excluded.byte_len",
+                        params![item.sample_key, digest, byte_len as i64, now],
+                    )?;
+                    let warn_json = if item.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&item.warnings)?)
+                    };
+                    tx.execute(
+                        "UPDATE glyph_checkpoints
+                         SET stage = 'accepted', last_stable_stage = 'accepted', in_progress = 0,
+                             cache_key = ?1, artifact_hash = ?2,
+                             sample_score = COALESCE(?3, sample_score),
+                             provenance_json = ?4, warnings_json = ?5, updated_at = ?6
+                         WHERE codepoint = ?7",
+                        params![item.sample_key, digest, item.winning_score, prov_json, warn_json, now, cp],
+                    )?;
+                    out.push((item.ch, Some(sample.glyph.clone())));
+                }
+                (llmfont_vec::SampleExtractionOutcome::FallbackToMissing { failures, .. }, None) => {
+                    let reason = failures
+                        .iter()
+                        .map(|f| format!("{}: {}", f.source_id, f.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    tx.execute(
+                        "UPDATE glyph_checkpoints
+                         SET path = 'missing', stage = 'fallback_to_missing',
+                             last_stable_stage = 'fallback_to_missing', in_progress = 0,
+                             cache_key = ?1, error_message = ?2, updated_at = ?3
+                         WHERE codepoint = ?4",
+                        params![item.sample_key, reason, now, cp],
+                    )?;
+                    out.push((item.ch, None));
+                }
+                _ => unreachable!("outcome/blob pairing matches"),
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Load persisted warnings for all accepted Sample Glyphs (for deterministic resumed reports).
     pub fn load_all_sample_warnings(&self) -> CliResult<Vec<(char, Vec<String>)>> {
         let mut stmt = self.conn.prepare(
@@ -840,6 +985,23 @@ impl WorkspaceStore {
     }
 
     /// Apply multiple forward checkpoint transitions in a single SQLite transaction.
+    /// Read-only check whether a Missing Glyph already has a valid cached terminal artifact matching `eff_key`.
+    pub fn has_valid_missing_cache(
+        &self,
+        cache: &ContentAddressedCache,
+        ch: char,
+        eff_key: &str,
+    ) -> CliResult<bool> {
+        Ok(match self.get_glyph(ch)? {
+            Some(cp) => {
+                matches!(cp.stage, GlyphStage::Accepted | GlyphStage::Unresolved)
+                    && cp.cache_key.as_deref() == Some(eff_key)
+                    && self.load_cached_glyph(cache, ch)?.is_some()
+            }
+            None => false,
+        })
+    }
+
     pub fn load_cached_glyph(
         &self,
         cache: &ContentAddressedCache,

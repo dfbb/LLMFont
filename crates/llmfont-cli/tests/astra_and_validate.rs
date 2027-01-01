@@ -373,6 +373,8 @@ fn validate_refuses_cleared_routine_and_sample_glyphs_via_gate_and_aggregates_co
     )
     .unwrap();
     assert_eq!(report.codepoints.len(), 2);
+    assert_eq!(report.items.len(), 2);
+    assert_eq!(report.items[0].defect_type, "stroke_weight_thin");
     assert_eq!(report.common_rule_counts.get("stroke_weight_thin"), Some(&2));
     assert!(!report.common_rule_hints.is_empty());
     assert!(tmp.path().join("val-report.json").is_file());
@@ -380,6 +382,58 @@ fn validate_refuses_cleared_routine_and_sample_glyphs_via_gate_and_aggregates_co
     assert_eq!(mock.invoke_count(), 1);
     assert!(session.get_glyph('中').unwrap().is_none());
     assert!(session.get_glyph('田').unwrap().is_none());
+
+    // Prompt must document CAND / C1..C4 / S1..S4 columns and restrict defects to CAND.
+    let prompt = &mock.recorded_requests()[0].prompt;
+    assert!(prompt.contains("CAND"), "prompt missing CAND legend: {prompt}");
+    assert!(prompt.contains("C1..C4"), "prompt missing C1..C4 legend: {prompt}");
+    assert!(prompt.contains("S1..S4"), "prompt missing S1..S4 legend: {prompt}");
+
+    // Online validate MUST fail with non-zero error on transport failure or invalid schema JSON,
+    // instead of silently returning offline_bypass=true.
+    let mut fail_mock = MockCodexAdapter::new([CodexTransportOutput::Failed {
+        status: AstraAuditStatus::Failed,
+        message: "codex exited 1".into(),
+    }]);
+    let err = run_validate_with_candidates(
+        &mut session,
+        &args,
+        &[make_entry('中')],
+        &mut fail_mock,
+        DEFAULT_ASTRA_MODEL,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), llmfont_cli::ExitCode::RuntimeError);
+
+    let mut invalid_mock = MockCodexAdapter::new([CodexTransportOutput::ResponseJson(
+        r#"{"verdict":"broken"}"#.into(),
+    )]);
+    let err = run_validate_with_candidates(
+        &mut session,
+        &args,
+        &[make_entry('田')],
+        &mut invalid_mock,
+        DEFAULT_ASTRA_MODEL,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), llmfont_cli::ExitCode::RuntimeError);
+
+    // Offline mode still cleanly succeeds with explicit offline_bypass.
+    let mut offline_mock = MockCodexAdapter::default();
+    let off_rep = run_validate_with_candidates(
+        &mut session,
+        &args,
+        &[make_entry('日')],
+        &mut offline_mock,
+        DEFAULT_ASTRA_MODEL,
+        true,
+    )
+    .unwrap();
+    assert!(off_rep.offline_bypass.is_some());
+    assert!(off_rep.items.is_empty());
+    assert_eq!(offline_mock.invoke_count(), 0);
 }
 
 #[test]

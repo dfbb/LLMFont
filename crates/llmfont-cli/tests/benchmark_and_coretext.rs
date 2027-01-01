@@ -34,6 +34,7 @@ fn rect_glyph(ch: char, x0: f64, x1: f64) -> CanonicalGlyph {
 #[test]
 fn versioned_thresholds_validate_and_reject_invalid_values() {
     let def = BenchmarkThresholds::default();
+    assert!((def.hybrid_escalation_min_iou - 0.78).abs() < 1e-6);
     def.validate().unwrap();
     let json = serde_json::to_string(&def).unwrap();
     let parsed: BenchmarkThresholds = serde_json::from_str(&json).unwrap();
@@ -66,10 +67,19 @@ fn five_style_splits_enforce_strict_zero_leakage_on_real_tests_datasets() {
         CalligraphyStyle::Lishu,
         CalligraphyStyle::Weibei,
     ];
+    let gbk = llmfont_core::TargetCharset::standard().unwrap();
     for style in expected_styles {
         let s = splits_a.iter().find(|sp| sp.style == style).unwrap();
         assert_eq!(s.style_chars.len(), 8);
         assert_eq!(s.eval_chars.len(), 8);
+        for &ch in s.style_chars.iter().chain(&s.eval_chars) {
+            assert!(
+                gbk.is_han(ch),
+                "Bug #8: non-GBK {} char U+{:04X} must be excluded",
+                style.as_str(),
+                ch as u32
+            );
+        }
         assert_no_leakage(
             &s.style_chars,
             &s.eval_chars,

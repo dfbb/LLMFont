@@ -334,77 +334,225 @@ pub fn parse_manifest_json(
 }
 
 /// Discover samples inside `chinese-calligraphy-dataset-with-calligrapher` (`<style>/<char>/<id>.gif`).
+/// Discover calligraphy sample images under `root` with adaptive layout recognition:
+/// - When `style = Some(name)`, preserve the strict 3-level lookup `<root>/<name>/<char>/*.<ext>`.
+/// - When `style = None`, auto-detect:
+///   1. Flat single-character files `<root>/<char|U+XXXX>.<ext>`.
+///   2. Two-level single-calligrapher directory `<root>/<char>/*.<ext>`.
+///   3. Three-level multi-style root `<root>/<style>/<char>/*.<ext>` — returns an error listing
+///      available styles if 2+ style subdirectories exist instead of silently mixing calligraphers.
 pub fn discover_calligraphy_dataset(
     root: &Path,
     style: Option<&str>,
 ) -> ImgResult<Vec<DiscoveredSample>> {
-    let style_dirs: Vec<(String, PathBuf)> = match style {
-        Some(name) => vec![(name.to_string(), root.join(name))],
-        None => {
-            let mut dirs = Vec::new();
-            for entry in fs::read_dir(root)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if !name.starts_with('.') {
-                            dirs.push((name.to_string(), path));
-                        }
-                    }
-                }
-            }
-            dirs.sort_by(|a, b| a.0.cmp(&b.0));
-            dirs
-        }
-    };
+    if let Some(name) = style {
+        return collect_style_dir_samples(name, &root.join(name));
+    }
 
-    let mut out = Vec::new();
-    for (style_name, style_dir) in style_dirs {
-        let mut char_dirs = Vec::new();
-        for entry in fs::read_dir(&style_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
+    let root_label = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("samples");
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = match entry.file_name().to_str() {
+            Some(n) if !n.starts_with('.') => n.to_string(),
+            _ => continue,
+        };
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut flat_samples: Vec<(char, String, PathBuf)> = Vec::new();
+    let mut char_dir_samples: Vec<DiscoveredSample> = Vec::new();
+    let mut style_dirs: Vec<(String, PathBuf)> = Vec::new();
+
+    for (name, path) in entries {
+        if path.is_file() {
+            if ImageFormat::from_path(&path).is_none() {
                 continue;
             }
-            if let Some(name) = entry.file_name().to_str() {
-                if let Some(ch) = single_char(name) {
-                    char_dirs.push((ch, path));
-                }
+            if let Some(ch) = path.file_stem().and_then(|s| s.to_str()).and_then(parse_char_stem) {
+                flat_samples.push((ch, name, path));
             }
-        }
-        char_dirs.sort_by_key(|(ch, _)| *ch);
-
-        for (ch, char_dir) in char_dirs {
-            let mut files = Vec::new();
-            for entry in fs::read_dir(&char_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_file() || ImageFormat::from_path(&path).is_none() {
-                    continue;
+        } else if path.is_dir() {
+            match probe_subdir(&name, &path)? {
+                SubdirKind::StyleDir => style_dirs.push((name, path)),
+                SubdirKind::CharDir { ch, mut files } => {
+                    files.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, img_path) in files {
+                        let stem = img_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("sample");
+                        char_dir_samples.push(DiscoveredSample {
+                            source_id: format!("{root_label}/{ch}/{stem}"),
+                            path: img_path,
+                            character: ch,
+                            style: Some(root_label.to_string()),
+                        });
+                    }
                 }
-                if let Some(fname) = entry.file_name().to_str() {
-                    files.push((fname.to_string(), path));
-                }
-            }
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (_, path) in files {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sample");
-                out.push(DiscoveredSample {
-                    source_id: format!("{style_name}/{ch}/{stem}"),
-                    path,
-                    character: ch,
-                    style: Some(style_name.clone()),
-                });
+                SubdirKind::EmptyOrUnrelated => {}
             }
         }
     }
 
+    if style_dirs.len() >= 2 {
+        let names: Vec<&str> = style_dirs.iter().map(|(n, _)| n.as_str()).collect();
+        return Err(ImgError::InvalidConfig(format!(
+            "multiple style subdirectories found under {} ({}); specify an explicit style name or point --samples-dir directly to a single calligrapher directory",
+            root.display(),
+            names.join(", ")
+        )));
+    }
+    if let Some((style_name, style_dir)) = style_dirs.into_iter().next() {
+        return collect_style_dir_samples(&style_name, &style_dir);
+    }
+    if !char_dir_samples.is_empty() {
+        char_dir_samples.sort_by(|a, b| a.character.cmp(&b.character).then_with(|| a.path.cmp(&b.path)));
+        return Ok(char_dir_samples);
+    }
+    if !flat_samples.is_empty() {
+        flat_samples.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return Ok(flat_samples
+            .into_iter()
+            .map(|(ch, _, path)| {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sample");
+                DiscoveredSample {
+                    source_id: format!("{root_label}/{ch}/{stem}"),
+                    path,
+                    character: ch,
+                    style: Some(root_label.to_string()),
+                }
+            })
+            .collect());
+    }
+    Ok(Vec::new())
+}
+
+enum SubdirKind {
+    StyleDir,
+    CharDir {
+        ch: char,
+        files: Vec<(String, PathBuf)>,
+    },
+    EmptyOrUnrelated,
+}
+
+fn probe_subdir(dir_name: &str, dir_path: &Path) -> ImgResult<SubdirKind> {
+    let dir_char = single_char(dir_name);
+    let mut direct_files = Vec::new();
+    let mut child_dirs = Vec::new();
+
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() {
+            if dir_char.is_some() && ImageFormat::from_path(&path).is_some() {
+                if let Some(fname) = entry.file_name().to_str() {
+                    direct_files.push((fname.to_string(), path));
+                }
+            }
+        } else if path.is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                if !name.starts_with('.') && single_char(name).is_some() {
+                    child_dirs.push(path);
+                }
+            }
+        }
+    }
+
+    if !direct_files.is_empty() {
+        return Ok(SubdirKind::CharDir {
+            ch: dir_char.expect("checked Some above"),
+            files: direct_files,
+        });
+    }
+    for child in child_dirs {
+        if dir_contains_image(&child)? {
+            return Ok(SubdirKind::StyleDir);
+        }
+    }
+    Ok(SubdirKind::EmptyOrUnrelated)
+}
+
+fn dir_contains_image(dir: &Path) -> ImgResult<bool> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && ImageFormat::from_path(&path).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_style_dir_samples(style_name: &str, style_dir: &Path) -> ImgResult<Vec<DiscoveredSample>> {
+    let mut char_dirs = Vec::new();
+    for entry in fs::read_dir(style_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(ch) = single_char(name) {
+                char_dirs.push((ch, path));
+            }
+        }
+    }
+    char_dirs.sort_by_key(|(ch, _)| *ch);
+
+    let mut out = Vec::new();
+    for (ch, char_dir) in char_dirs {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&char_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() || ImageFormat::from_path(&path).is_none() {
+                continue;
+            }
+            if let Some(fname) = entry.file_name().to_str() {
+                files.push((fname.to_string(), path));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (_, path) in files {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sample");
+            out.push(DiscoveredSample {
+                source_id: format!("{style_name}/{ch}/{stem}"),
+                path,
+                character: ch,
+                style: Some(style_name.to_string()),
+            });
+        }
+    }
+
     Ok(out)
+}
+
+fn parse_char_stem(stem: &str) -> Option<char> {
+    if let Some(ch) = single_char(stem) {
+        return Some(ch);
+    }
+    let hex = stem
+        .strip_prefix("U+")
+        .or_else(|| stem.strip_prefix("u+"))?;
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cp = u32::from_str_radix(hex, 16).ok()?;
+    char::from_u32(cp).filter(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 /// Discover single-character PNG headwords inside `kangxi-1716/sources/png` (or its `字头PNG` child),

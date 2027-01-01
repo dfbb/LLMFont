@@ -617,3 +617,78 @@ fn promotion_gate_partitions_actual_encoded_lengths_and_verifies_topology() {
     let intersecting = RawOutline::new(Some('回'), vec![bowtie, hole], FillRule::NonZero, Some(1000.0));
     assert!(!outlines_preserve_topology(&src, &intersecting));
 }
+
+#[test]
+fn adamw_state_safetensors_roundtrips_bitwise_and_shrinks_over_6x_vs_pretty_json() {
+    use llmfont_gen::{read_adamw_state_safetensors, write_adamw_state_safetensors};
+    use llmfont_mlx::{AdamWParamSnapshot, AdamWStateSnapshot};
+
+    let dir = std::env::temp_dir().join(format!("llmfont_adamw_st_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Realistic FP32 AdamW moments wrapped in VaeTrainerState (matching real trainer_state.json nesting).
+    let n = 16_384usize;
+    let m: Vec<f32> = (0..n).map(|i| -(((i as f32) + 1.0) * 0.123_456_79).abs().sin() * 1.234_567_9e-11 - 1.111_111_1e-12).collect();
+    let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.019_283_74).cos().abs() * 3.456_789e-15 + 1.234_567_8e-16).collect();
+    let snap = AdamWStateSnapshot {
+        step: 7,
+        params: vec![AdamWParamSnapshot {
+            shape: vec![128, 128],
+            m,
+            v,
+        }],
+    };
+    let legacy_state = llmfont_gen::VaeTrainerState {
+        checkpoint_id: "gen-000001-test".into(),
+        weights_sha256: "0".repeat(64),
+        global_step: 7,
+        rng_seed: 42,
+        rng_step: 7,
+        dataset_cursor: 0,
+        dataset_version: "kangxi-1716-v1".into(),
+        target_max_len: 512,
+        promotion_status: PROMOTION_CANDIDATE.into(),
+        adamw_rel: None,
+        adamw_sha256: None,
+        adamw_step: 7,
+        adamw: Some(snap.clone()),
+    };
+
+    let st_path = dir.join("adamw_state.safetensors");
+    let sha = write_adamw_state_safetensors(&st_path, "gen-000001-test", &snap).unwrap();
+    let json_bytes = serde_json::to_vec_pretty(&legacy_state).unwrap();
+    let st_size = std::fs::metadata(&st_path).unwrap().len();
+    assert!(
+        (json_bytes.len() as f64) / (st_size as f64) > 6.0,
+        "expected >6x shrinkage: pretty_json={} bytes vs safetensors={} bytes",
+        json_bytes.len(),
+        st_size
+    );
+
+    let reloaded = read_adamw_state_safetensors(&st_path, "gen-000001-test", 7, &sha).unwrap();
+    assert_eq!(reloaded.step, 7);
+    assert_eq!(reloaded.params.len(), 1);
+    assert_eq!(reloaded.params[0].shape, vec![128, 128]);
+    for (a, b) in snap.params[0].m.iter().zip(&reloaded.params[0].m) {
+        assert_eq!(a.to_bits(), b.to_bits(), "moment m must roundtrip bitwise identically");
+    }
+    for (a, b) in snap.params[0].v.iter().zip(&reloaded.params[0].v) {
+        assert_eq!(a.to_bits(), b.to_bits(), "moment v must roundtrip bitwise identically");
+    }
+
+    // Tampered SHA or mismatched checkpoint_id or step must fail closed.
+    assert!(matches!(
+        read_adamw_state_safetensors(&st_path, "gen-000001-test", 7, "deadbeef"),
+        Err(GenError::WeightMismatch(_))
+    ));
+    assert!(matches!(
+        read_adamw_state_safetensors(&st_path, "gen-000002-other", 7, &sha),
+        Err(GenError::WeightMismatch(_))
+    ));
+    assert!(matches!(
+        read_adamw_state_safetensors(&st_path, "gen-000001-test", 8, &sha),
+        Err(GenError::WeightMismatch(_))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

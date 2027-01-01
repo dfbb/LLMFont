@@ -152,3 +152,38 @@ fn contact_sheet_rejects_empty_or_oversized_or_invalid_options() {
         Err(QaError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn contact_sheet_deduplicates_label_matching_codepoint_tag() {
+    let opts = ContactSheetOptions {
+        cell_size: 64,
+        padding: 8,
+        label_width: 96,
+        header_height: 24,
+        ..ContactSheetOptions::default()
+    };
+    let base_entry = |label: Option<&str>| {
+        vec![ContactSheetEntry {
+            codepoint: '永',
+            candidate: gen_glyph('永'),
+            content_refs: Vec::new(),
+            style_refs: Vec::new(),
+            label: label.map(str::to_string),
+        }]
+    };
+
+    let without_label = render_contact_sheet(&base_entry(None), &opts).expect("no label");
+    let duplicate_label =
+        render_contact_sheet(&base_entry(Some("U+6C38")), &opts).expect("duplicate label");
+    let distinct_label =
+        render_contact_sheet(&base_entry(Some("HARD")), &opts).expect("distinct label");
+
+    assert_eq!(
+        duplicate_label.png_bytes, without_label.png_bytes,
+        "label equal to U+XXXX must not draw a duplicate second line"
+    );
+    assert_ne!(
+        distinct_label.png_bytes, without_label.png_bytes,
+        "distinct label must still be rendered below U+XXXX"
+    );
+}

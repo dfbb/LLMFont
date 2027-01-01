@@ -819,3 +819,152 @@ fn checkpoint_conversion_and_cache_preserve_vae_max_len_and_hyper_parameters() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn parallel_sharded_hash_preserves_exact_digest_and_fingerprints_detect_changes() {
+    use std::collections::BTreeMap;
+
+    use llmfont_mlx::{
+        compute_asset_fingerprint, compute_asset_hash, compute_file_fingerprint,
+        write_safetensors_atomic, DType, SafetensorsAsset, SafetensorsTensorWrite,
+    };
+    use sha2::{Digest, Sha256};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "llmfont_mlx_perf1_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Build 4 shards with unsorted insertion order in weight_map to exercise sorted combination.
+    let mut weight_map = serde_json::Map::new();
+    let shard_names = [
+        "model-00001-of-00004.safetensors",
+        "model-00002-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+        "model-00004-of-00004.safetensors",
+    ];
+    for (i, name) in shard_names.iter().enumerate().rev() {
+        let bytes = vec![(i as u8).wrapping_mul(37).wrapping_add(11); 16];
+        write_safetensors_atomic(
+            tmp_dir.join(name),
+            &[SafetensorsTensorWrite {
+                name: &format!("t{i}"),
+                dtype: DType::Float32,
+                shape: &[4],
+                bytes: &bytes,
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        weight_map.insert(format!("t{i}"), serde_json::Value::String((*name).into()));
+    }
+    let idx_bytes = serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap();
+    let idx_path = tmp_dir.join("model.safetensors.index.json");
+    std::fs::write(&idx_path, &idx_bytes).unwrap();
+
+    // Independently compute expected v1 digest directly from the specification formula.
+    let mut expected = Sha256::new();
+    expected.update(b"llmfont-sharded-safetensors-v1\n");
+    expected.update((idx_bytes.len() as u64).to_le_bytes());
+    expected.update(&idx_bytes);
+    for name in shard_names {
+        let raw = std::fs::read(tmp_dir.join(name)).unwrap();
+        let digest = hex::encode(Sha256::digest(&raw));
+        expected.update(name.as_bytes());
+        expected.update(b"\n");
+        expected.update((raw.len() as u64).to_le_bytes());
+        expected.update(digest.as_bytes());
+        expected.update(b"\n");
+    }
+    let expected_hex = hex::encode(expected.finalize());
+    assert_eq!(compute_asset_hash(&tmp_dir).unwrap(), expected_hex);
+    assert_eq!(compute_asset_hash(&idx_path).unwrap(), expected_hex);
+
+    // Asset fingerprint covers index + 4 sorted shards.
+    let fp1 = compute_asset_fingerprint(&tmp_dir).unwrap();
+    assert_eq!(fp1.kind, "sharded");
+    assert_eq!(fp1.files.len(), 5);
+    assert_eq!(fp1.files[0].name, "model.safetensors.index.json");
+    assert_eq!(fp1.files[1].name, shard_names[0]);
+    assert_eq!(fp1.files[4].name, shard_names[3]);
+    assert!(fp1.files.iter().all(|f| f.size > 0 && f.mtime_ns > 0 && f.header_sha256.len() == 64));
+    assert_eq!(compute_asset_fingerprint(&idx_path).unwrap(), fp1);
+
+    // Modifying a shard byte changes its header_sha256 (small file fits in header window).
+    let shard2_path = tmp_dir.join(shard_names[1]);
+    let mut s2 = std::fs::read(&shard2_path).unwrap();
+    let last = s2.len() - 1;
+    s2[last] ^= 0xFF;
+    std::fs::write(&shard2_path, &s2).unwrap();
+    let fp2 = compute_asset_fingerprint(&tmp_dir).unwrap();
+    assert_ne!(fp2.files[2].header_sha256, fp1.files[2].header_sha256);
+
+    // Single arbitrary file fingerprint (e.g. GlyphWiki dump or ckpt).
+    let dump = tmp_dir.join("dump.txt");
+    std::fs::write(&dump, b"u4e00 99:0:0:10:100:190:100\n").unwrap();
+    let dfp1 = compute_file_fingerprint(&dump).unwrap();
+    assert_eq!(dfp1.name, "dump.txt");
+    assert_eq!(dfp1.size, 28);
+    assert_eq!(dfp1.header_sha256.len(), 64);
+    std::fs::write(&dump, b"u4e00 99:0:0:10:100:190:101\n").unwrap();
+    let dfp2 = compute_file_fingerprint(&dump).unwrap();
+    assert_ne!(dfp2.header_sha256, dfp1.header_sha256);
+
+    // Single-file asset fingerprint.
+    let single_fp = compute_asset_fingerprint(&dump).unwrap();
+    assert_eq!(single_fp.kind, "single");
+    assert_eq!(single_fp.files.len(), 1);
+    assert_eq!(single_fp.files[0], dfp2);
+
+    // index.json fingerprint must hash full file contents (>64 KiB), not just first 64 KiB.
+    let big_dir = tmp_dir.join("big_idx");
+    std::fs::create_dir_all(&big_dir).unwrap();
+    let w_bytes = [0u8; 16];
+    write_safetensors_atomic(
+        big_dir.join("model-00001-of-00001.safetensors"),
+        &[SafetensorsTensorWrite {
+            name: "w",
+            dtype: DType::Float32,
+            shape: &[4],
+            bytes: &w_bytes,
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let padding = "x".repeat(70 * 1024);
+    let idx_v1 = serde_json::to_vec(&serde_json::json!({
+        "metadata": { "pad": padding },
+        "weight_map": { "w": "model-00001-of-00001.safetensors" }
+    }))
+    .unwrap();
+    assert!(idx_v1.len() > 64 * 1024);
+    let big_idx_path = big_dir.join("model.safetensors.index.json");
+    std::fs::write(&big_idx_path, &idx_v1).unwrap();
+    let big_fp1 = compute_asset_fingerprint(&big_dir).unwrap();
+    assert_eq!(
+        big_fp1.files[0].header_sha256,
+        hex::encode(Sha256::digest(&idx_v1)),
+        "index.json fingerprint must cover entire file"
+    );
+
+    // verify_metadata_only validates header, tensor offsets, and shard presence in O(1).
+    let meta = SafetensorsAsset::verify_metadata_only(&big_dir).expect("valid metadata");
+    assert_eq!(meta.shard_count, 1);
+    assert_eq!(meta.tensor_count, 1);
+
+    // Deleting a referenced shard or corrupting header JSON fails verify_metadata_only.
+    let shard_path = big_dir.join("model-00001-of-00001.safetensors");
+    let shard_bak = std::fs::read(&shard_path).unwrap();
+    std::fs::remove_file(&shard_path).unwrap();
+    assert!(SafetensorsAsset::verify_metadata_only(&big_dir).is_err());
+
+    let mut corrupt = shard_bak;
+    corrupt[8] = b'{';
+    corrupt[9] = b'!';
+    std::fs::write(&shard_path, &corrupt).unwrap();
+    assert!(SafetensorsAsset::verify_metadata_only(&big_dir).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

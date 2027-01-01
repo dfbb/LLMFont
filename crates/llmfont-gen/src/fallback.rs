@@ -8,7 +8,10 @@ use llmfont_core::{
     CanonicalGlyph, CubicContour, CubicSegment, FillRule, GlyphProvenance, Point, RawOutline,
     CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM, HAN_ADVANCE_WIDTH,
 };
-use llmfont_kage::{render_brush_fallback, BrushProfile, ComponentNode, PlacementBox, StructuralSkeleton};
+use llmfont_kage::{
+    render_brush_fallback, stroke_centerline, BrushProfile, ComponentNode, ExpandedStroke,
+    PlacementBox, StructuralSkeleton,
+};
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 
 use crate::error::{GenError, GenResult};
@@ -18,6 +21,7 @@ use crate::references::{ContentRefSlot, ContentRefSource, ContentReferenceSet, S
 use crate::compress::CompressionConfig;
 
 const KAGE_TO_UPM: f64 = 5.0; // 1000.0 / 200.0
+const COMPONENT_HALF_STROKE_PAD_KAGE: f64 = 6.0; // 30 UPM half-stroke width in 200x200 KAGE space
 
 pub use llmfont_core::RepairDirective;
 
@@ -98,7 +102,7 @@ pub fn reassemble_from_components<F>(
 where
     F: FnMut(&ComponentNode) -> GenResult<CanonicalGlyph>,
 {
-    if !skeleton.has_reliable_decomposition || skeleton.component_tree.is_empty() {
+    if !skeleton.can_reassemble_components() || skeleton.component_tree.is_empty() {
         return Err(GenError::InvalidOutline(format!(
             "U+{:04X} has no reliable KAGE component decomposition; route to BrushFallback",
             codepoint as u32
@@ -107,9 +111,21 @@ where
 
     let mut combined_contours = Vec::new();
     let mut parts = Vec::with_capacity(skeleton.component_tree.len());
+    let mut stroke_cursor = 0usize;
     for node in &skeleton.component_tree {
         let part_glyph = generate_part(node)?;
-        let placed = place_contours_in_box(part_glyph.contours(), node.placement)?;
+        // `can_reassemble_components()` guarantees `top_level_inline_strokes == 0`, so
+        // `skeleton.strokes` slices align strictly with top-level `component_tree` order.
+        let end = stroke_cursor.saturating_add(node.stroke_count);
+        let target_box = if node.stroke_count > 0 && end <= skeleton.strokes.len() {
+            component_stroke_target_box(&skeleton.strokes[stroke_cursor..end], node.placement)
+        } else {
+            node.placement
+        };
+        stroke_cursor = end;
+        // Both Generated and HanCentered1000 BrushFallback sub-glyphs are centered/padded;
+        // align their tight ink bbox to the component's true transformed KAGE stroke box.
+        let placed = place_contours_in_box(part_glyph.contours(), target_box, true)?;
         combined_contours.extend(placed);
         parts.push(node.resolved_name.clone());
     }
@@ -136,7 +152,38 @@ where
     Ok(glyph)
 }
 
-fn place_contours_in_box(contours: &[CubicContour], bbox: PlacementBox) -> GenResult<Vec<CubicContour>> {
+fn component_stroke_target_box(strokes: &[ExpandedStroke], placement: PlacementBox) -> PlacementBox {
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for stroke in strokes {
+        for [x, y] in stroke_centerline(&stroke.primitive) {
+            if x.is_finite() && y.is_finite() {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        return placement;
+    }
+    let x1 = (min_x - COMPONENT_HALF_STROKE_PAD_KAGE).max(placement.x1);
+    let y1 = (min_y - COMPONENT_HALF_STROKE_PAD_KAGE).max(placement.y1);
+    let x2 = (max_x + COMPONENT_HALF_STROKE_PAD_KAGE).min(placement.x2);
+    let y2 = (max_y + COMPONENT_HALF_STROKE_PAD_KAGE).min(placement.y2);
+    if x2 > x1 + 1e-6 && y2 > y1 + 1e-6 {
+        PlacementBox::new(x1, y1, x2, y2)
+    } else {
+        placement
+    }
+}
+
+fn place_contours_in_box(
+    contours: &[CubicContour],
+    bbox: PlacementBox,
+    align_ink_bbox: bool,
+) -> GenResult<Vec<CubicContour>> {
     let w = bbox.width();
     let h = bbox.height();
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
@@ -149,9 +196,34 @@ fn place_contours_in_box(contours: &[CubicContour], bbox: PlacementBox) -> GenRe
     let dst_y_bottom = CANONICAL_ASCENDER - bbox.y2 * KAGE_TO_UPM;
     let dst_h = h * KAGE_TO_UPM;
 
+    let (mut src_x0, mut src_w, mut src_y0, mut src_h) =
+        (0.0, CANONICAL_UPEM, CANONICAL_DESCENDER, CANONICAL_UPEM);
+    if align_ink_bbox && !contours.is_empty() {
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for c in contours {
+            if let Some(bb) = c.bbox() {
+                min_x = min_x.min(bb.min_x);
+                min_y = min_y.min(bb.min_y);
+                max_x = max_x.max(bb.max_x);
+                max_y = max_y.max(bb.max_y);
+            }
+        }
+        let ink_w = max_x - min_x;
+        let ink_h = max_y - min_y;
+        if ink_w.is_finite() && ink_w >= 20.0 {
+            src_x0 = min_x;
+            src_w = ink_w;
+        }
+        if ink_h.is_finite() && ink_h >= 20.0 {
+            src_y0 = min_y;
+            src_h = ink_h;
+        }
+    }
+
     let map_pt = |p: Point| -> Point {
-        let u = p.x / CANONICAL_UPEM;
-        let v = (p.y - CANONICAL_DESCENDER) / CANONICAL_UPEM;
+        let u = (p.x - src_x0) / src_w;
+        let v = (p.y - src_y0) / src_h;
         Point::new(dst_x0 + u * dst_w, dst_y_bottom + v * dst_h)
     };
 

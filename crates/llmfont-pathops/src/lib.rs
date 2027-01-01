@@ -12,9 +12,12 @@ pub use planar::{boolean_union, find_self_intersections, try_find_self_intersect
 pub use refit::refit_contours;
 pub use validate::{normalize_winding, validate_contours};
 
-use llmfont_core::{
-    CanonicalGlyph, CubicContour, FillRule, GlyphProvenance, Point, RawOutline, MIN_CONTOUR_AREA,
-};
+use llmfont_core::{CanonicalGlyph, CubicContour, FillRule, GlyphProvenance, Point, RawOutline};
+
+/// Default minimum absolute contour area (square UPM) matched to the `1000 UPM` integer `glyf` grid.
+pub const DEFAULT_MIN_CONTOUR_AREA: f64 = 4.0;
+/// Default minimum segment length (UPM) matched to TrueType `i16` quantization.
+pub const DEFAULT_MIN_SEGMENT_LEN: f64 = 0.05;
 
 /// Controls coordinate positioning and advance width emitted on cleaned glyphs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,8 +48,8 @@ impl Default for CleanupConfig {
         Self {
             refit_tolerance: 0.25,
             corner_angle_rad: 0.35,
-            min_contour_area: MIN_CONTOUR_AREA,
-            min_segment_len: 1e-4,
+            min_contour_area: DEFAULT_MIN_CONTOUR_AREA,
+            min_segment_len: DEFAULT_MIN_SEGMENT_LEN,
             enable_refit: true,
         }
     }

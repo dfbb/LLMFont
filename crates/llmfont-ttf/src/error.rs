@@ -14,7 +14,11 @@ pub enum TtfError {
     #[error("missing required Noto fallback asset: {0}")]
     MissingFallbackAsset(String),
 
-    #[error("Noto fallback bundle missing {} required Fallback Symbol(s): {missing:?}", missing.len())]
+    #[error(
+        "Noto fallback bundle missing {} required Fallback Symbol(s): {missing:?}{}",
+        missing.len(),
+        missing_math_hint(missing)
+    )]
     MissingFallbackCoverage { missing: Vec<char> },
 
     #[error("invalid Noto fallback style or metrics: {0}")]
@@ -52,4 +56,18 @@ pub enum TtfError {
 
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+fn missing_math_hint(missing: &[char]) -> &'static str {
+    let has_math = missing.iter().any(|&ch| {
+        matches!(
+            ch as u32,
+            0x2200..=0x22FF | 0x27C0..=0x27EF | 0x2980..=0x29FF | 0x2A00..=0x2AFF
+        )
+    });
+    if has_math {
+        " (hint: configure optional 'math' slot using Noto Sans Math / NotoSansMath-Regular.ttf)"
+    } else {
+        ""
+    }
 }

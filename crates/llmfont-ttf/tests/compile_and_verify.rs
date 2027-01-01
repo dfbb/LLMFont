@@ -558,9 +558,28 @@ fn readback_enforces_exact_han_advance_lsb_micro_holes_han_noto_ban_sample_set_a
     let err = verify_ttf_bytes(&bad_lsb, &base_exp).unwrap_err();
     assert!(matches!(err, TtfError::Verification(ref m) if m.contains("LSB")), "{err:?}");
 
-    // P-20: Missing micro-hole (< 1 sq UPM) in decoded TTF must fail read-back!
+    // P-20: Missing significant hole (>= 4.0 sq UPM) in decoded TTF must fail read-back!
     let mut hole_exp = base_exp.clone();
     hole_exp.original_glyphs = hole_exp
+        .original_glyphs
+        .into_iter()
+        .map(|g| {
+            if g.codepoint() == '口' {
+                let mut cs_vec = g.contours().to_vec();
+                cs_vec.push(rect_ccw(200.0, 200.0, 202.5, 202.5));
+                CanonicalGlyph::try_new('口', cs_vec, CANONICAL_UPEM, g.provenance().clone())
+                    .unwrap()
+            } else {
+                g
+            }
+        })
+        .collect();
+    let err = verify_ttf_bytes(&compiled.bytes, &hole_exp).unwrap_err();
+    assert!(matches!(err, TtfError::Verification(ref m) if m.contains("contour")), "{err:?}");
+
+    // Legacy cached glyph carrying a sub-4.0 UPM^2 sliver still verifies cleanly when cu2qu filters it.
+    let mut sliver_exp = base_exp.clone();
+    sliver_exp.original_glyphs = sliver_exp
         .original_glyphs
         .into_iter()
         .map(|g| {
@@ -574,8 +593,8 @@ fn readback_enforces_exact_han_advance_lsb_micro_holes_han_noto_ban_sample_set_a
             }
         })
         .collect();
-    let err = verify_ttf_bytes(&compiled.bytes, &hole_exp).unwrap_err();
-    assert!(matches!(err, TtfError::Verification(ref m) if m.contains("contour")), "{err:?}");
+    verify_ttf_bytes(&compiled.bytes, &sliver_exp)
+        .expect("sub-4.0 UPM^2 legacy sliver filtered consistently by verify_readback");
 
     // P-23a: Han Character with NotoFallback provenance rejected at compile entrypoint!
     let mut bad_han = glyphs.clone();
@@ -617,4 +636,248 @@ fn readback_enforces_exact_han_advance_lsb_micro_holes_han_noto_ban_sample_set_a
         .collect();
     let err = verify_ttf_bytes(&compiled.bytes, &downgraded_exp).unwrap_err();
     assert!(matches!(err, TtfError::Verification(ref m) if m.contains("Sample Glyph")), "{err:?}");
+}
+
+#[test]
+fn compiled_ttf_writes_deterministic_nonzero_head_timestamps_and_passes_pinched_glyph_readback() {
+    let cs = TargetCharset::standard().unwrap();
+    let pinched = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(100.0, 100.51), Point::new(100.0, 140.0)),
+        CubicSegment::new(
+            Point::new(100.0, 140.0),
+            Point::new(166.67, 87.6),
+            Point::new(233.33, 87.6),
+            Point::new(300.0, 140.0),
+        ),
+        CubicSegment::from_line(Point::new(300.0, 140.0), Point::new(300.0, 100.51)),
+        CubicSegment::from_line(Point::new(300.0, 100.51), Point::new(100.0, 100.51)),
+    ]);
+    let glyphs = vec![
+        CanonicalGlyph::try_new('上', vec![pinched], CANONICAL_UPEM, GlyphProvenance::BrushFallback)
+            .unwrap(),
+        CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+    ];
+    let compiled = compile_ttf_subset(&glyphs, &cs, &CompileOptions::default())
+        .expect("pinched glyph compiles and passes strict verify_readback");
+    let font = FontRef::new(&compiled.bytes).unwrap();
+    let head = font.head().unwrap();
+    assert_eq!(head.created().as_secs(), 3_850_070_400);
+    assert_eq!(head.modified().as_secs(), 3_850_070_400);
+}
+
+#[test]
+fn verify_allows_outer_contour_split_and_thin_outer_sliver_drop_within_error_bound_while_protecting_counters() {
+    let cs = TargetCharset::standard().unwrap();
+
+    // Bug #13 case A (U+6886 梆): 6 primary CW strokes + 1 ultra-thin CW outer sliver
+    // of area -4.635 UPM^2 (0.3 x 15.45) overlapping/hugging the edge of stroke 0.
+    // On i16 rounding the sliver collapses; dropping it shifts geometry by <= 0.3 UPM.
+    let mut bang_contours = vec![
+        rect_cw(100.0, 100.0, 180.0, 700.0),
+        rect_cw(240.0, 100.0, 320.0, 700.0),
+        rect_cw(380.0, 100.0, 460.0, 700.0),
+        rect_cw(520.0, 100.0, 600.0, 700.0),
+        rect_cw(660.0, 100.0, 740.0, 700.0),
+        rect_cw(800.0, 100.0, 880.0, 700.0),
+        rect_cw(180.0, 200.0, 180.3, 215.45),
+    ];
+    assert!(bang_contours[6].signed_area() <= -4.0);
+    // Keep disjoint by nudging sliver 0.1 UPM outside stroke 0.
+    bang_contours[6] = rect_cw(180.1, 200.0, 180.4, 215.45);
+    let bang_glyph =
+        CanonicalGlyph::try_new('梆', bang_contours, CANONICAL_UPEM, GlyphProvenance::BrushFallback)
+            .unwrap();
+    let bang_compiled = compile_ttf_subset(
+        &[
+            bang_glyph,
+            CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+        ],
+        &cs,
+        &CompileOptions::default(),
+    )
+    .expect("U+6886 narrow outer sliver (-4.635 UPM^2) must compile & verify within error bound");
+    assert!(bang_compiled.report.max_cu2qu_error <= 2.5);
+
+    // Bug #13 case B (U+6708 月): 5-contour orig vs 6-contour valid repaired TTF where a
+    // 1.0 UPM thin waist bridging two CW lobes splits into two disjoint CW contours (new cap
+    // edges are 1.0 UPM tall -> Hausdorff error <= 1.0 UPM <= 2.5 UPM, zero counter loss).
+    let yue_ttf_contours = vec![
+        rect_cw(100.0, 100.0, 300.0, 700.0),
+        rect_cw(301.0, 100.0, 500.0, 700.0),
+        rect_cw(550.0, 100.0, 700.0, 700.0),
+        rect_cw(750.0, 100.0, 850.0, 400.0),
+        rect_cw(750.0, 450.0, 850.0, 700.0),
+        rect_cw(150.0, 710.0, 850.0, 760.0),
+    ];
+    let yue_ttf_glyph = CanonicalGlyph::try_new(
+        '月',
+        yue_ttf_contours,
+        CANONICAL_UPEM,
+        GlyphProvenance::BrushFallback,
+    )
+    .unwrap();
+    let yue_compiled = compile_ttf_subset(
+        &[
+            yue_ttf_glyph,
+            CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+        ],
+        &cs,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    // Single CW dumbbell connecting (100..300) and (301..500) via a 1.0 UPM waist at y=400..401.
+    let dumbbell = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(100.0, 100.0), Point::new(100.0, 700.0)),
+        CubicSegment::from_line(Point::new(100.0, 700.0), Point::new(300.0, 700.0)),
+        CubicSegment::from_line(Point::new(300.0, 700.0), Point::new(300.0, 401.0)),
+        CubicSegment::from_line(Point::new(300.0, 401.0), Point::new(301.0, 401.0)),
+        CubicSegment::from_line(Point::new(301.0, 401.0), Point::new(301.0, 700.0)),
+        CubicSegment::from_line(Point::new(301.0, 700.0), Point::new(500.0, 700.0)),
+        CubicSegment::from_line(Point::new(500.0, 700.0), Point::new(500.0, 100.0)),
+        CubicSegment::from_line(Point::new(500.0, 100.0), Point::new(301.0, 100.0)),
+        CubicSegment::from_line(Point::new(301.0, 100.0), Point::new(301.0, 400.0)),
+        CubicSegment::from_line(Point::new(301.0, 400.0), Point::new(300.0, 400.0)),
+        CubicSegment::from_line(Point::new(300.0, 400.0), Point::new(300.0, 100.0)),
+        CubicSegment::from_line(Point::new(300.0, 100.0), Point::new(100.0, 100.0)),
+    ]);
+    let yue_orig_merged = CanonicalGlyph::try_new(
+        '月',
+        vec![
+            dumbbell,
+            rect_cw(550.0, 100.0, 700.0, 700.0),
+            rect_cw(750.0, 100.0, 850.0, 400.0),
+            rect_cw(750.0, 450.0, 850.0, 700.0),
+            rect_cw(150.0, 710.0, 850.0, 760.0),
+        ],
+        CANONICAL_UPEM,
+        GlyphProvenance::BrushFallback,
+    )
+    .unwrap();
+    let yue_exp = ReadbackExpectations {
+        expected_codepoints: vec!['月', ' '],
+        space_codepoints: vec![' '],
+        non_space_codepoints: vec!['月'],
+        original_glyphs: vec![
+            yue_orig_merged,
+            CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+        ],
+        ..ReadbackExpectations::default()
+    };
+    llmfont_ttf::verify_ttf_bytes(&yue_compiled.bytes, &yue_exp)
+        .expect("U+6708 outer split 5->6 within error bound and zero counter loss must pass");
+}
+
+#[test]
+fn exempts_sub_pixel_ccw_slit_while_enforcing_real_counter_and_error_bounds() {
+    let cs = TargetCharset::standard().unwrap();
+
+    // Mirror real U+56CA (囊): large CW outer + real CCW counter + 53.74 x 0.72 sub-pixel CCW slit
+    // (area ~38.7 >= 4.0, minor dim 0.72 < 1.0 UPM, >80 UPM inside solid ink).
+    let outer = rect_cw(50.0, 0.0, 950.0, 820.0);
+    let real_hole = rect_ccw(425.0, 500.0, 565.0, 650.0);
+    let sub_pixel_slit = rect_ccw(317.95, 451.60, 371.69, 452.32);
+    assert!(sub_pixel_slit.signed_area() >= 4.0);
+    assert!(sub_pixel_slit.bbox().unwrap().height() < 1.0);
+
+    let glyph = CanonicalGlyph::try_new(
+        '囊',
+        vec![outer, real_hole, sub_pixel_slit],
+        CANONICAL_UPEM,
+        GlyphProvenance::BrushFallback,
+    )
+    .unwrap();
+    let compiled = compile_ttf_subset(
+        &[
+            glyph,
+            CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+        ],
+        &cs,
+        &CompileOptions::default(),
+    )
+    .expect("sub-pixel CCW slit (< 1.0 UPM height) must not block compilation/readback");
+    assert!(compiled.report.max_cu2qu_error <= 2.5);
+}
+
+#[test]
+fn exempts_tilted_sub_pixel_cw_outer_needle_within_error_bound_while_rejecting_ccw_diagonal() {
+    let cs = TargetCharset::standard().unwrap();
+
+    // Mirror real U+7F62 (罢) c[4]: tilted ~11 deg 2-segment CW outer needle
+    // (area ~ -7.66, axis-aligned bbox 3.43 x 17.07, 2*|area|/perim ~ 0.44 < 1.0 UPM)
+    // alongside primary CW contour.
+    let primary = rect_cw(118.0, 318.0, 143.0, 360.0);
+    // Two opposing cubic arcs between (118.45, 339.30) and (115.02, 356.37) bowing ~0.33 UPM apart.
+    let tilted_needle = CubicContour::new(vec![
+        CubicSegment::new(
+            Point::new(118.45, 339.30),
+            Point::new(117.10, 345.00),
+            Point::new(115.95, 350.70),
+            Point::new(115.02, 356.37),
+        ),
+        CubicSegment::new(
+            Point::new(115.02, 356.37),
+            Point::new(116.58, 350.70),
+            Point::new(117.73, 345.00),
+            Point::new(118.45, 339.30),
+        ),
+    ]);
+    let area = tilted_needle.signed_area();
+    assert!(area < -4.0, "expected CW area < -4.0, got {area}");
+    let bb = tilted_needle.bbox().unwrap();
+    assert!(bb.width() > 2.0 && bb.height() > 2.0, "bbox={bb:?}");
+
+    let glyph = CanonicalGlyph::try_new(
+        '罢',
+        vec![primary, tilted_needle],
+        CANONICAL_UPEM,
+        GlyphProvenance::BrushFallback,
+    )
+    .unwrap();
+    let compiled = compile_ttf_subset(
+        &[
+            glyph,
+            CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+        ],
+        &cs,
+        &CompileOptions::default(),
+    )
+    .expect("tilted sub-pixel CW outer needle must compile & verify cleanly");
+    assert!(compiled.report.max_cu2qu_error <= 2.5);
+
+    // Same tilted geometry reversed as a CCW inner counter inside a large outer box
+    // (bbox 3.43 x 17.07, >= 1.0 UPM in both axes, area > 4.0) MUST still be rejected.
+    let mut ccw_diag = CubicContour::new(vec![
+        CubicSegment::new(
+            Point::new(118.45, 339.30),
+            Point::new(117.10, 345.00),
+            Point::new(115.95, 350.70),
+            Point::new(115.02, 356.37),
+        ),
+        CubicSegment::new(
+            Point::new(115.02, 356.37),
+            Point::new(116.58, 350.70),
+            Point::new(117.73, 345.00),
+            Point::new(118.45, 339.30),
+        ),
+    ]);
+    ccw_diag.reverse();
+    let enclosing = CanonicalGlyph::try_new(
+        '口',
+        vec![rect_cw(50.0, 200.0, 300.0, 500.0), ccw_diag],
+        CANONICAL_UPEM,
+        GlyphProvenance::BrushFallback,
+    )
+    .unwrap();
+    assert!(
+        compile_ttf_subset(
+            &[
+                enclosing,
+                CanonicalGlyph::try_new(' ', vec![], 250.0, GlyphProvenance::NotoFallback).unwrap(),
+            ],
+            &cs,
+            &CompileOptions::default(),
+        )
+        .is_err(),
+        "CCW diagonal inner counter must NOT be exempted"
+    );
 }

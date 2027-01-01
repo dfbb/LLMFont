@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use llmfont_core::{parse_svg, FillRule, KangxiSvgIndex};
+use llmfont_core::{
+    parse_generative_svg, parse_svg, parse_svg_with_mode, FillRule, KangxiSvgIndex, SvgParseMode,
+    Winding,
+};
 
 fn assert_close(actual: f64, expected: f64, tol: f64) {
     assert!(
@@ -145,4 +148,91 @@ fn kangxi_svg_index_resolves_alias_and_loads_real_dataset_svgs() {
         bb.min_y
     );
     assert!(bb.max_y < 880.0 && bb.max_y > 700.0);
+}
+
+#[test]
+fn generative_svg_infers_viewbox_allows_overlaps_and_converts_primitives() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200px" height="100px" preserveAspectRatio="xMidYMid meet" xml:space="preserve" class="glyph" data-src="sv">
+        <g style="fill:#000000;stroke:none" fill-opacity="1" opacity="1">
+            <path fill-rule="nonzero" d="M20 10 L180 10 L180 30 L20 30 Z"/>
+            <path fill-rule="evenodd" stroke="#000" stroke-width="0" d="M90 0 L110 0 L110 90 L90 90 Z"/>
+            <rect x="10" y="10" width="40" height="20" rx="5" ry="5" fill="#010101"/>
+            <circle cx="150" cy="50" r="10"/>
+            <ellipse cx="50" cy="70" rx="12" ry="6"/>
+            <polygon points="100,20 120,40 80,40"/>
+            <polyline points="140,70 160,70 150,90"/>
+            <path fill="none" stroke="none" d="M0 0 L5 0 L5 5 Z"/>
+            <rect x="0" y="0" width="0" height="10"/>
+            <circle cx="10" cy="10" r="0"/>
+            <polygon points="10,10 20,20"/>
+        </g>
+    </svg>"##;
+
+    let outline = parse_generative_svg(svg, Some('十')).expect("parse generative svg");
+    assert_eq!(outline.codepoint, Some('十'));
+    assert_eq!(outline.fill_rule, FillRule::NonZero);
+    // 2 paths + rect + circle + ellipse + polygon + polyline = 7 contours; skipped 4 no-ops.
+    assert_eq!(outline.contours.len(), 7);
+    assert!(outline.is_finite());
+
+    // First path spans x=[20, 180] in width=200 -> [100, 900], y=[10, 30] in height=100 -> [580, 780].
+    let p0 = outline.contours[0].bbox().unwrap();
+    assert_close(p0.min_x, 100.0, 1e-6);
+    assert_close(p0.max_x, 900.0, 1e-6);
+    assert_close(p0.min_y, 580.0, 1e-6);
+    assert_close(p0.max_y, 780.0, 1e-6);
+
+    // Circle cx=150, cy=50, r=10 in (200x100) -> x=[700, 800], y=[280, 480].
+    let circle = outline.contours[3].bbox().unwrap();
+    assert_close(circle.min_x, 700.0, 1e-3);
+    assert_close(circle.max_x, 800.0, 1e-3);
+    assert_close(circle.min_y, 280.0, 1e-3);
+    assert_close(circle.max_y, 480.0, 1e-3);
+
+    // Strict mode still rejects the same generative SVG.
+    assert!(parse_svg(svg, Some('十')).is_err());
+    assert!(parse_svg_with_mode(svg, Some('十'), SvgParseMode::StrictAsset).is_err());
+    assert!(parse_svg_with_mode(svg, Some('十'), SvgParseMode::Generative).is_ok());
+
+    // Security invariants remain strict in generative mode.
+    let invalid = [
+        r#"<!DOCTYPE svg SYSTEM "http://example.com/a.dtd"><svg width="100" height="100"/>"#,
+        r#"<svg width="100" height="100"><image href="x.png"/></svg>"#,
+        r##"<svg width="100" height="100"><use xlink:href="#a"/></svg>"##,
+        r##"<svg width="100" height="100"><path fill="url(#g)" d="M0 0 L10 0 L10 10 Z"/></svg>"##,
+        r#"<svg width="100" height="100"><path style="fill:url(#g)" d="M0 0 L10 0 L10 10 Z"/></svg>"#,
+        r#"<svg width="100" height="100"><script>alert(1)</script></svg>"#,
+        r#"<svg xmlns:xlink="https://evil.example/ns" width="100" height="100"><path d="M0 0 L10 0 L10 10 Z"/></svg>"#,
+        r#"<svg width="100" height="100"><path d="M0 0 L10 0 L10 10"/></svg>"#,
+        r#"<svg width="0" height="100"><path d="M0 0 L10 0 L10 10 Z"/></svg>"#,
+        r#"<svg><path d="M0 0 L10 0 L10 10 Z"/></svg>"#,
+        r#"<svg width="100" height="100"><polygon points="0,0 10,0 10"/></svg>"#,
+        r#"<svg width="100" height="100"><path fill="none" stroke="black" d="M0 0 L10 0 L10 10 Z"/></svg>"#,
+        r#"<svg width="100" height="100"><path style="fill:none;stroke:black" d="M0 0 L10 0 L10 10 Z"/></svg>"#,
+    ];
+    for (i, case) in invalid.iter().enumerate() {
+        assert!(
+            parse_generative_svg(case, None).is_err(),
+            "generative security/invalid case #{i} should be rejected: {case}"
+        );
+    }
+}
+
+#[test]
+fn generative_svg_normalizes_per_path_winding_and_evenodd_holes_to_nonzero() {
+    // Path 1 (horizontal bar) wound CW in Y-up; Path 2 (vertical bar) wound CCW in Y-up;
+    // Path 3 (evenodd square with same-direction inner hole) should emit CW outer + CCW hole.
+    let svg = r#"<svg width="200" height="200">
+        <path fill="black" d="M 10 40 L 110 40 L 110 60 L 10 60 Z"/>
+        <path fill="black" d="M 50 10 L 50 90 L 70 90 L 70 10 Z"/>
+        <path fill="black" fill-rule="evenodd" d="M 120 120 L 180 120 L 180 180 L 120 180 Z M 135 135 L 165 135 L 165 165 L 135 165 Z"/>
+    </svg>"#;
+
+    let outline = parse_generative_svg(svg, Some('十')).expect("parse opposite-winding paths");
+    assert_eq!(outline.fill_rule, FillRule::NonZero);
+    assert_eq!(outline.contours.len(), 4);
+    assert_eq!(outline.contours[0].winding(), Some(Winding::Clockwise));
+    assert_eq!(outline.contours[1].winding(), Some(Winding::Clockwise));
+    assert_eq!(outline.contours[2].winding(), Some(Winding::Clockwise));
+    assert_eq!(outline.contours[3].winding(), Some(Winding::CounterClockwise));
 }

@@ -11,17 +11,37 @@ use llmfont_gen::{
     PromotionGateThresholds, SamplingConfig, VaeTrainConfig, CHECKPOINT_POINTER_FILE,
     PROMOTION_CANDIDATE,
 };
-use llmfont_mlx::{AdamW, MemoryPressureController, SafetensorsAsset};
+use llmfont_mlx::{AdamW, CheckpointArchive, MemoryPressureController, SafetensorsAsset, TensorSource};
 use llmfont_pathops::CleanupConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::assets::EXTENDED_VAE_ASSET_PREFIX;
+use crate::assets::{EXTENDED_VAE_ASSET_PREFIX, FLOWVECFONT_ASSET_ID};
 use crate::benchmark::{assert_no_leakage, StyleSplit};
 use crate::cache::sha256_file_streaming;
 use crate::cli::FinetuneVaeArgs;
+use crate::commands::parse_char_list;
 use crate::error::{CliError, CliResult};
 use crate::session::WorkspaceSession;
 use crate::store::{AssetRecord, WorkspaceOverrides};
+
+/// Default mixed short (`<=256` tokens) + long (`>256` tokens) Kangxi character set
+/// ensuring `--run-gate`/`--promote` have both required buckets out of the box.
+const DEFAULT_FINETUNE_CANDIDATES_512: &[char] = &[
+    '一', '十', '口', '日', '中', '木', '水', '永', '田', '明',
+    '僞', '儘', '勨', '噲', '壃', '壢', '壺', '壼',
+];
+const DEFAULT_FINETUNE_CANDIDATES_1024: &[char] = &[
+    '一', '十', '口', '日', '中', '木', '水', '永', '田', '明',
+    '墟', '淮', '溭', '竉', '箾', '豶',
+];
+
+fn open_checkpoint_source(path: &Path) -> CliResult<Box<dyn TensorSource>> {
+    if matches!(path.extension().and_then(|e| e.to_str()), Some("ckpt" | "pth")) {
+        Ok(Box::new(CheckpointArchive::open(path)?))
+    } else {
+        Ok(Box::new(SafetensorsAsset::open(path)?))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinetuneVaeReport {
@@ -60,9 +80,6 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
     };
     train_cfg.validate()?;
 
-    let ckpt_asset_path = args.checkpoint.as_deref().ok_or_else(|| {
-        CliError::Input("--checkpoint <model.safetensors> is required for finetune-vae".into())
-    })?;
     let kangxi_dir = args.kangxi_dir.as_deref().ok_or_else(|| {
         CliError::Input("--kangxi-dir <path> is required for finetune-vae".into())
     })?;
@@ -70,6 +87,20 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
     // Hold exclusive workspace lock and run startup recovery/cleanup across training & promotion.
     let mut session =
         WorkspaceSession::open_writer(&args.work_dir, WorkspaceOverrides::default())?;
+
+    // Bug #7A: auto-discover FLOWVECFONT_ASSET_ID from --work-dir when --checkpoint is omitted.
+    let ckpt_asset_path = match &args.checkpoint {
+        Some(p) => p.clone(),
+        None => {
+            let rec = session
+                .get_asset(FLOWVECFONT_ASSET_ID)?
+                .ok_or_else(|| CliError::AssetVerification {
+                    asset: FLOWVECFONT_ASSET_ID.into(),
+                    reason: "pass --checkpoint <model.safetensors|model.ckpt> or run `llmfont prepare` in --work-dir".into(),
+                })?;
+            std::path::PathBuf::from(rec.path)
+        }
+    };
 
     let out_dir = args
         .output_dir
@@ -92,9 +123,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
             )?;
             (v, o, state.rng_step, state.dataset_cursor)
         } else {
-            let mut asset = SafetensorsAsset::open(ckpt_asset_path)?;
+            let mut source = open_checkpoint_source(&ckpt_asset_path)?;
             // Keep the newly extended VAE returned by `extend_max_len`.
-            let v = FvfVae::from_source(&mut asset, base_cfg)?
+            let v = FvfVae::from_source(source.as_mut(), base_cfg)?
                 .extend_max_len(args.target_max_len)?;
             let o = AdamW::new(adamw_cfg)?;
             (v, o, 0u64, 0usize)
@@ -105,8 +136,11 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
     let mut held_out: BTreeSet<char> = args
         .held_out
         .as_deref()
-        .map(|s| s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect())
-        .unwrap_or_default();
+        .map(parse_char_list)
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
 
     // P-36: load shared benchmark splits to exclude ALL held-out eval chars (and alias targets).
     if let Some(splits_path) = &args.splits_file {
@@ -124,11 +158,16 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
         max_len: args.target_max_len,
         ..CodecConfig::default()
     };
-    let candidate_cps: Vec<char> = args
-        .chars
-        .as_deref()
-        .map(|s| s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect())
-        .unwrap_or_else(|| vec!['一', '十', '口', '日', '中', '木', '水', '永', '田', '明']);
+    let candidate_cps: Vec<char> = match args.chars.as_deref() {
+        Some(raw) => parse_char_list(raw)?,
+        None => {
+            if args.target_max_len == 1024 {
+                DEFAULT_FINETUNE_CANDIDATES_1024.to_vec()
+            } else {
+                DEFAULT_FINETUNE_CANDIDATES_512.to_vec()
+            }
+        }
+    };
     let samples = build_kangxi_training_split(
         &kangxi,
         &candidate_cps,
@@ -188,9 +227,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
     let mut gate_report = None;
     let mut promoted = false;
     if args.run_gate || args.promote {
-        let mut asset = SafetensorsAsset::open(Path::new(ckpt_asset_path))?;
-        let base_vae = FvfVae::from_source(&mut asset, base_cfg)?;
-        let flow = FlowModel::from_source(&mut asset, FlowConfig::default_ref_xl())?;
+        let mut source = open_checkpoint_source(&ckpt_asset_path)?;
+        let base_vae = FvfVae::from_source(source.as_mut(), base_cfg)?;
+        let flow = FlowModel::from_source(source.as_mut(), FlowConfig::default_ref_xl())?;
 
         // P-08: partition real candidate glyphs by actual encoded token length (<=256 short vs >256 long).
         let mut all_gate_glyphs: Vec<CanonicalGlyph> = Vec::new();
@@ -293,4 +332,52 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
         gate_report,
         promoted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_finetune_candidates_cover_short_and_long_kangxi_buckets_and_parse_uplus() {
+        assert_eq!(
+            parse_char_list("U+4E00, u+6c38, 日").unwrap(),
+            vec!['一', '永', '日']
+        );
+
+        let kangxi_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kangxi-1716");
+        if !kangxi_root.is_dir() {
+            return;
+        }
+        let kangxi = KangxiSvgIndex::from_dataset_root(&kangxi_root).unwrap();
+        for (max_len, cands) in [
+            (512usize, DEFAULT_FINETUNE_CANDIDATES_512),
+            (1024usize, DEFAULT_FINETUNE_CANDIDATES_1024),
+        ] {
+            let mut glyphs = Vec::new();
+            for &ch in cands {
+                if let Ok(raw) = kangxi.load_svg(ch) {
+                    if let Ok(g) = llmfont_pathops::cleanup_outline(
+                        &raw,
+                        llmfont_core::GlyphProvenance::SampleGlyph {
+                            source_id: format!("ft-{:04X}", ch as u32),
+                            rank: 0,
+                        },
+                        llmfont_pathops::MetricsPolicy::HanCentered1000,
+                        &CleanupConfig::default(),
+                    ) {
+                        glyphs.push(g);
+                    }
+                }
+            }
+            let part = partition_promotion_gate_glyphs(&glyphs, 256, max_len).unwrap();
+            assert!(
+                part.short.len() >= 4 && !part.long.is_empty(),
+                "max_len={max_len}: expected >=4 short and >=1 long, got {} short, {} long, {} overflow",
+                part.short.len(),
+                part.long.len(),
+                part.overflowing.len()
+            );
+        }
+    }
 }

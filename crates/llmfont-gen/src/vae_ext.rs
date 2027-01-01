@@ -9,8 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use llmfont_core::{rasterize_outline, CanonicalGlyph, KangxiSvgIndex, RasterOptions};
 use llmfont_mlx::{
     eval_all, memory_stats, value_and_grad, write_safetensors_atomic, AdamW, AdamWConfig,
-    AdamWStateSnapshot, Array, DType, MemoryBackoffConfig, MemoryPressureController,
-    SafetensorsAsset, SafetensorsTensorWrite, TensorSource,
+    AdamWParamSnapshot, AdamWStateSnapshot, Array, DType, MemoryBackoffConfig,
+    MemoryPressureController, SafetensorsAsset, SafetensorsTensorWrite, TensorSource,
 };
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use serde::{Deserialize, Serialize};
@@ -178,6 +178,9 @@ pub struct VaeStepMetrics {
 }
 
 /// Serializable training resume state saved alongside `vae.safetensors`.
+/// Optimizer moments live in compact binary `adamw_state.safetensors` (`adamw_rel`)
+/// for >6x smaller checkpoints and bitwise-equivalent `--resume`; `adamw` is retained
+/// only for backward-compatible loading of legacy inline JSON checkpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaeTrainerState {
     #[serde(default)]
@@ -192,7 +195,135 @@ pub struct VaeTrainerState {
     pub dataset_version: String,
     pub target_max_len: usize,
     pub promotion_status: String,
-    pub adamw: AdamWStateSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adamw_rel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adamw_sha256: Option<String>,
+    #[serde(default)]
+    pub adamw_step: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adamw: Option<AdamWStateSnapshot>,
+}
+
+/// Write an [`AdamWStateSnapshot`] as compact exact FP32 safetensors (`param.{i}.m` / `param.{i}.v`)
+/// and return the file's SHA-256 hex digest.
+pub fn write_adamw_state_safetensors(
+    path: impl AsRef<Path>,
+    checkpoint_id: &str,
+    snapshot: &AdamWStateSnapshot,
+) -> GenResult<String> {
+    snapshot.validate()?;
+    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(snapshot.params.len() * 2);
+    for (idx, param) in snapshot.params.iter().enumerate() {
+        let mut m_bytes = Vec::with_capacity(param.m.len() * 4);
+        for &v in &param.m {
+            m_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut v_bytes = Vec::with_capacity(param.v.len() * 4);
+        for &v in &param.v {
+            v_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        owned.push((format!("param.{idx}.m"), param.shape.clone(), m_bytes));
+        owned.push((format!("param.{idx}.v"), param.shape.clone(), v_bytes));
+    }
+    let writes: Vec<SafetensorsTensorWrite<'_>> = owned
+        .iter()
+        .map(|(name, shape, bytes)| SafetensorsTensorWrite {
+            name: name.as_str(),
+            dtype: DType::Float32,
+            shape: shape.as_slice(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    let mut meta = BTreeMap::new();
+    meta.insert("checkpoint_id".to_string(), checkpoint_id.to_string());
+    meta.insert("adamw_step".to_string(), snapshot.step.to_string());
+    meta.insert("param_count".to_string(), snapshot.params.len().to_string());
+    let path = path.as_ref();
+    write_safetensors_atomic(path, &writes, &meta)?;
+    Ok(sha256_hex(&fs::read(path)?))
+}
+
+/// Read and strictly verify a compact binary `adamw_state.safetensors` file.
+pub fn read_adamw_state_safetensors(
+    path: impl AsRef<Path>,
+    expected_checkpoint_id: &str,
+    expected_step: u64,
+    expected_sha256: &str,
+) -> GenResult<AdamWStateSnapshot> {
+    let path = path.as_ref();
+    let raw = fs::read(path)?;
+    let actual_sha = sha256_hex(&raw);
+    if actual_sha != expected_sha256 {
+        return Err(GenError::WeightMismatch(format!(
+            "adamw_state SHA-256 mismatch for {expected_checkpoint_id}: expected {expected_sha256}, got {actual_sha}"
+        )));
+    }
+    let asset = SafetensorsAsset::open(path)?;
+    let meta = asset.metadata();
+    if meta.get("checkpoint_id").map(String::as_str) != Some(expected_checkpoint_id) {
+        return Err(GenError::WeightMismatch(format!(
+            "adamw_state checkpoint_id={:?} != expected {expected_checkpoint_id:?}",
+            meta.get("checkpoint_id")
+        )));
+    }
+    let step = meta
+        .get("adamw_step")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| GenError::WeightMismatch("adamw_state missing valid adamw_step".into()))?;
+    if step != expected_step {
+        return Err(GenError::WeightMismatch(format!(
+            "adamw_state step={step} != expected {expected_step}"
+        )));
+    }
+    let param_count = meta
+        .get("param_count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| GenError::WeightMismatch("adamw_state missing valid param_count".into()))?;
+
+    let mut params = Vec::with_capacity(param_count);
+    for idx in 0..param_count {
+        let m_name = format!("param.{idx}.m");
+        let v_name = format!("param.{idx}.v");
+        let m_meta = asset
+            .tensor_meta(&m_name)
+            .ok_or_else(|| GenError::WeightMismatch(format!("missing tensor `{m_name}`")))?;
+        let v_meta = asset
+            .tensor_meta(&v_name)
+            .ok_or_else(|| GenError::WeightMismatch(format!("missing tensor `{v_name}`")))?;
+        if m_meta.shape != v_meta.shape
+            || m_meta.dtype != DType::Float32
+            || v_meta.dtype != DType::Float32
+        {
+            return Err(GenError::WeightMismatch(format!(
+                "adamw_state tensor mismatch for param {idx}: m={m_meta:?} v={v_meta:?}"
+            )));
+        }
+        let shape = m_meta.shape.clone();
+        let m_bytes = asset.read_tensor_bytes(&m_name)?;
+        let v_bytes = asset.read_tensor_bytes(&v_name)?;
+        let m = bytes_to_f32_vec(&m_bytes)?;
+        let v = bytes_to_f32_vec(&v_bytes)?;
+        params.push(AdamWParamSnapshot { shape, m, v });
+    }
+    let snap = AdamWStateSnapshot { step, params };
+    snap.validate()?;
+    Ok(snap)
+}
+
+fn bytes_to_f32_vec(bytes: &[u8]) -> GenResult<Vec<f32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(GenError::WeightMismatch(format!(
+            "FP32 tensor byte length {} is not a multiple of 4",
+            bytes.len()
+        )));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
 }
 
 /// Atomic pointer tying one committed checkpoint generation's weights and trainer state.
@@ -474,6 +605,10 @@ pub fn save_vae_training_checkpoint_with_cursor(
     write_safetensors_atomic(&weights_path, &writes, &metadata)?;
 
     let weights_sha256 = sha256_hex(&fs::read(&weights_path)?);
+    let adamw_snap = optimizer.snapshot()?;
+    let adamw_rel = format!("{rel_dir}/adamw_state.safetensors");
+    let adamw_path = dir.join(&adamw_rel);
+    let adamw_sha256 = write_adamw_state_safetensors(&adamw_path, &checkpoint_id, &adamw_snap)?;
     let state = VaeTrainerState {
         checkpoint_id: checkpoint_id.clone(),
         weights_sha256: weights_sha256.clone(),
@@ -484,7 +619,10 @@ pub fn save_vae_training_checkpoint_with_cursor(
         dataset_version: dataset_version.clone(),
         target_max_len: vae.config().max_len,
         promotion_status: promotion_status.to_string(),
-        adamw: optimizer.snapshot()?,
+        adamw_rel: Some(adamw_rel),
+        adamw_sha256: Some(adamw_sha256),
+        adamw_step: adamw_snap.step,
+        adamw: None,
     };
     let state_bytes = serde_json::to_vec_pretty(&state)
         .map_err(|e| GenError::InvalidConfig(format!("failed to serialize trainer state: {e}")))?;
@@ -589,10 +727,23 @@ fn load_vae_training_checkpoint_inner(
             state.target_max_len, expected_cfg.max_len
         )));
     }
-    if state.global_step != pointer.global_step || state.global_step != state.adamw.step {
+    let adamw_snapshot = if let Some(rel) = state.adamw_rel.as_deref() {
+        let expected_sha = state.adamw_sha256.as_deref().ok_or_else(|| {
+            GenError::WeightMismatch("trainer_state has adamw_rel without adamw_sha256".into())
+        })?;
+        let adamw_path = safe_rel_child_path(dir, rel)?;
+        read_adamw_state_safetensors(&adamw_path, &pointer.checkpoint_id, state.adamw_step, expected_sha)?
+    } else if let Some(legacy) = state.adamw.clone() {
+        legacy
+    } else {
+        return Err(GenError::WeightMismatch(
+            "trainer_state missing both adamw_rel and legacy inline adamw snapshot".into(),
+        ));
+    };
+    if state.global_step != pointer.global_step || state.global_step != adamw_snapshot.step {
         return Err(GenError::WeightMismatch(format!(
             "step mismatch: pointer={} trainer_state={} adamw={}",
-            pointer.global_step, state.global_step, state.adamw.step
+            pointer.global_step, state.global_step, adamw_snapshot.step
         )));
     }
     if state.dataset_version != pointer.dataset_version
@@ -639,7 +790,7 @@ fn load_vae_training_checkpoint_inner(
     check_meta(PROMOTION_STATUS_KEY, &state.promotion_status)?;
 
     let vae = FvfVae::from_source(&mut asset, expected_cfg)?;
-    let optimizer = AdamW::from_snapshot(adamw_cfg, &state.adamw)?;
+    let optimizer = AdamW::from_snapshot(adamw_cfg, &adamw_snapshot)?;
     Ok((vae, optimizer, state))
 }
 

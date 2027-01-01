@@ -16,6 +16,7 @@ pub use cu2qu::{
 };
 pub use error::{TtfError, TtfResult};
 pub use noto::{
-    FallbackGlyphSource, NotoBundle, NotoFontSlot, StylePairing, TargetStyleMetrics,
+    FallbackGlyphSource, NotoBundle, NotoFontSlot, NotoPinManifest, StylePairing,
+    TargetStyleMetrics,
 };
 pub use verify::{verify_ttf_bytes, verify_ttf_file, ReadbackExpectations, ReadbackReport};

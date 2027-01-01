@@ -51,20 +51,24 @@ fn make_skeleton(
 ) -> StructuralSkeleton {
     let mut stroke_counts_by_kind = BTreeMap::new();
     stroke_counts_by_kind.insert(KageStrokeKind::Line, stroke_count);
-    let strokes = (0..stroke_count)
-        .map(|i| ExpandedStroke {
-            kind: KageStrokeKind::Line,
-            primitive: StrokePrimitive {
-                a1: 1,
-                a2: 0,
-                a3: 0,
-                p1: [20.0, 20.0 + (i as f64) * 5.0],
-                p2: [180.0, 20.0 + (i as f64) * 5.0],
-                p3: [180.0, 20.0 + (i as f64) * 5.0],
-                p4: [180.0, 20.0 + (i as f64) * 5.0],
-            },
+    let strokes: Vec<ExpandedStroke> = (0..stroke_count)
+        .map(|i| {
+            let y = 50.0 + (i as f64) * (100.0 / (stroke_count.saturating_sub(1).max(1) as f64));
+            ExpandedStroke {
+                kind: KageStrokeKind::Line,
+                primitive: StrokePrimitive {
+                    a1: 1,
+                    a2: 0,
+                    a3: 0,
+                    p1: [20.0, y],
+                    p2: [180.0, y],
+                    p3: [180.0, y],
+                    p4: [180.0, y],
+                },
+            }
         })
         .collect();
+    let expected_connected_components = llmfont_kage::estimate_connected_components(&strokes);
     let expected_bbox = boxes
         .iter()
         .map(|&(_, b)| b)
@@ -99,6 +103,9 @@ fn make_skeleton(
         aspect_ratio: w / h,
         total_stroke_length: stroke_count as f64 * 120.0,
         stroke_density: stroke_count as f64 * 120.0 / (w * h),
+        expected_connected_components,
+        top_level_inline_strokes: 0,
+        has_valid_top_level_partition: reliable,
         has_reliable_decomposition: reliable,
         structural_basis_available: true,
         subcomponent_japan_fallbacks: Vec::new(),
@@ -489,4 +496,278 @@ fn missing_or_unavailable_structural_basis_blocks_routine_clearance_but_preserve
         .warnings
         .iter()
         .any(|w| w.kind == DefectKind::MissingStructuralBasis && w.severity == DefectSeverity::Warning));
+}
+
+fn real_kage_index() -> llmfont_kage::GlyphWikiIndex {
+    let entries: BTreeMap<String, String> = [
+        ("u4e2d-j", "1:12:13:35:58:35:121$1:2:2:35:58:165:58$1:22:23:165:58:165:121$1:2:2:35:121:165:121$1:0:0:100:16:100:184"),
+        ("u4e2d-g", "99:0:0:0:0:200:200:u4e2d-j"),
+        ("u56d7-j", "1:12:13:30:28:30:172$1:2:2:30:28:170:28$1:22:23:170:28:170:172$1:2:2:30:172:170:172"),
+        ("u738b-j", "1:0:0:24:32:176:32$1:0:0:33:101:167:101$1:32:32:100:32:100:171$1:0:0:14:171:186:171"),
+        ("u7389-j", "99:0:0:0:0:200:200:u738b-j$2:7:8:124:115:146:129:160:152"),
+        ("u56fd-j", "99:0:0:0:0:200:200:u56d7-j$99:0:0:35:30:165:170:u7389-j"),
+        ("u56fd-g", "99:0:0:0:0:200:200:u56fd-j"),
+        ("u5927-g", "1:0:0:17:73:183:73$7:0:7:100:16:100:49:100:153:14:185$2:7:0:110:73:118:147:177:177"),
+        ("u5929-g", "1:0:0:27:32:173:32$1:0:0:17:88:183:88$7:32:7:100:32:100:71:100:153:14:185$2:7:0:106:88:119:150:177:177"),
+        ("u5c71-g", "1:0:32:100:18:100:165$1:0:413:34:58:34:165$1:2:2:34:165:166:165$1:0:23:166:58:166:165"),
+        ("u6c34-g", "1:0:4:100:15:100:182$1:0:2:18:70:73:70$2:22:7:73:70:64:137:13:168$2:0:7:172:56:154:74:120:97$2:7:0:103:37:112:130:181:163"),
+        ("u6c38-g", "2:7:8:66:13:102:23:120:43$1:0:2:34:60:100:60$1:22:4:100:60:100:183$1:0:2:16:93:71:93$2:22:7:71:93:61:145:13:174$2:0:7:171:64:152:81:119:104$2:7:0:108:60:121:135:180:166"),
+        ("u201a2-03", "2:0:7:102:16:68:71:11:97$2:7:0:98:19:133:66:179:85"),
+        ("cdp-8de3-14-var-001", "1:0:0:57:84:143:84$1:0:0:33:117:167:117$1:32:32:100:84:100:178$2:7:8:47:132:66:146:70:167$2:0:7:147:132:138:149:120:178$1:0:0:19:178:181:178"),
+        ("u91d1-g", "99:0:0:0:0:200:206:u201a2-03$99:0:0:0:0:200:200:cdp-8de3-14-var-001"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let diag = llmfont_kage::IndexDiagnostics {
+        indexed_entries: entries.len(),
+        ..Default::default()
+    };
+    llmfont_kage::GlyphWikiIndex::from_entries(entries, diag)
+}
+
+#[test]
+fn intersecting_regular_script_han_glyphs_do_not_false_positive_merged_strokes_and_true_blobs_still_fail() {
+    use llmfont_kage::{extract_skeleton, render_skeleton, ExpansionLimits, KageStyle};
+
+    let idx = real_kage_index();
+    let cfg = QualityGateConfig::default();
+    let kaishu_stats = StyleStats {
+        sample_count: 64,
+        mean_ink_ratio: 0.24,
+        std_ink_ratio: 0.06,
+        mean_centroid_offset_x: 0.0,
+        mean_centroid_offset_y: 0.0,
+        cursive_connectivity: 0.0,
+    };
+
+    for ch in ['中', '国', '大', '天', '山', '水', '永', '金'] {
+        let skel = extract_skeleton(&idx, ch, GlyphStandard::Gb, ExpansionLimits::default())
+            .unwrap_or_else(|e| panic!("skeleton for {ch}: {e}"));
+        let raw = render_skeleton(&skel, Some(ch), KageStyle::Gothic)
+            .unwrap_or_else(|e| panic!("render {ch}: {e}"));
+        let glyph = cleanup_outline(
+            &raw,
+            GlyphProvenance::Generated {
+                model: "test-model".into(),
+                refs: vec!["u6c38".into()],
+                repair_round: 0,
+            },
+            MetricsPolicy::PreserveMetrics {
+                advance_width: HAN_ADVANCE_WIDTH,
+            },
+            &CleanupConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("cleanup {ch}: {e}"));
+
+        let report = audit_glyph(&glyph, Some(&skel), &kaishu_stats, &cfg, cfg.max_local_retries);
+        assert!(
+            !report.defects.iter().any(|d| d.kind == DefectKind::MergedStrokes),
+            "false positive MergedStrokes on regular-script `{ch}` (outer={}, strokes={}, expected_cc={}, ink={:.3}): {:?}",
+            report.metrics.outer_contour_count,
+            skel.stroke_count,
+            skel.expected_connected_components,
+            report.metrics.ink_ratio,
+            report.defects
+        );
+        assert!(
+            !report.defects.iter().any(|d| d.kind == DefectKind::BrokenStrokes),
+            "false positive BrokenStrokes on regular-script `{ch}`: {:?}",
+            report.defects
+        );
+    }
+
+    // Truly merged solid ink blob covering 国 (expected_connected_components >= 2, 1 outer contour, high ink).
+    let guo_skel = extract_skeleton(&idx, '国', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert!(guo_skel.expected_connected_components >= 2);
+    let blob = clean_glyph('国', &[(100.0, 20.0, 900.0, 740.0)]);
+    let blob_report = audit_glyph(&blob, Some(&guo_skel), &kaishu_stats, &cfg, cfg.max_local_retries);
+    assert!(
+        blob_report.defects.iter().any(|d| d.kind == DefectKind::MergedStrokes),
+        "merged ink blob must trigger MergedStrokes, got {:?}",
+        blob_report.defects
+    );
+
+    // Broken/shattered outline (16 separate tiny bars for 5-stroke 中) must still trigger BrokenStrokes.
+    let zhong_skel = extract_skeleton(&idx, '中', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    let shards: Vec<(f64, f64, f64, f64)> = (0..16)
+        .map(|i| {
+            let col = (i % 4) as f64;
+            let row = (i / 4) as f64;
+            let x0 = 200.0 + col * 160.0;
+            let y0 = 100.0 + row * 150.0;
+            (x0, y0, x0 + 80.0, y0 + 60.0)
+        })
+        .collect();
+    let broken = clean_glyph('中', &shards);
+    let broken_report = audit_glyph(&broken, Some(&zhong_skel), &kaishu_stats, &cfg, cfg.max_local_retries);
+    assert!(
+        broken_report.defects.iter().any(|d| d.kind == DefectKind::BrokenStrokes),
+        "shattered glyph must trigger BrokenStrokes, got {:?}",
+        broken_report.defects
+    );
+}
+
+#[test]
+fn stroke_centerline_coverage_catches_tao_missing_inline_tiger_component() {
+    use llmfont_kage::{extract_skeleton, render_skeleton, ExpansionLimits, KageStyle};
+
+    let entries: BTreeMap<String, String> = [
+        ("u53e3-j", "1:12:13:42:46:42:154$1:2:2:42:46:158:46$1:22:23:158:46:158:154$1:2:2:42:154:158:154"),
+        ("u53f7-g", "99:0:0:21:10:180:82:u53e3-j$1:0:0:16:93:187:93$1:32:413:76:93:65:124$1:2:2:65:124:149:124$2:22:4:149:124:146:163:118:182"),
+        ("u98df-g04", "2:0:7:106:63:73:107:15:132$2:7:0:101:71:132:100:176:116$2:7:8:91:85:103:95:106:104$1:12:413:62:112:62:178$1:2:2:62:112:136:112$1:22:23:136:112:136:145$1:2:2:62:145:136:145$1:0:2:62:128:136:128$2:32:7:62:178:74:175:102:169$2:0:7:160:145:150:153:128:165$2:7:8:80:154:137:164:163:179"),
+        // Full real u9955-g (饕): 号 + 10 inline 虎 strokes + 食
+        ("u9955-g", "99:0:0:5:10:102:102:u53f7-g:0:0:0$1:2:0:138:24:176:24$1:0:32:138:12:138:34$1:2:2:106:34:178:34$7:12:7:106:34:106:53:106:73:86:88$2:22:7:178:34:176:39:171:47$1:0:0:106:52:165:47$3:0:5:133:37:133:61:169:61$2:12:7:130:71:126:88:109:97$3:22:5:150:71:150:94:182:94$99:0:0:-2:30:202:199:u98df-g04:0:0:0$1:2:2:130:71:150:71"),
+        // Buggy Stage-3 assembly keeping only 99: components (号 + 食), silently dropping 虎!
+        ("u9955-dropped", "99:0:0:5:10:102:102:u53f7-g:0:0:0$99:0:0:-2:30:202:199:u98df-g04:0:0:0"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let diag = llmfont_kage::IndexDiagnostics {
+        indexed_entries: entries.len(),
+        ..Default::default()
+    };
+    let idx = llmfont_kage::GlyphWikiIndex::from_entries(entries, diag);
+
+    let full_skel = extract_skeleton(&idx, '饕', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    let dropped_skel = llmfont_kage::extract_skeleton_by_name(&idx, "u9955-dropped", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+
+    let render_clean = |sk: &StructuralSkeleton, prov: GlyphProvenance| {
+        let raw = render_skeleton(sk, Some('饕'), KageStyle::Gothic).unwrap();
+        cleanup_outline(
+            &raw,
+            prov,
+            MetricsPolicy::PreserveMetrics {
+                advance_width: HAN_ADVANCE_WIDTH,
+            },
+            &CleanupConfig::default(),
+        )
+        .unwrap()
+    };
+
+    let complete = render_clean(
+        &full_skel,
+        GlyphProvenance::Generated {
+            model: "test-model".into(),
+            refs: vec!["u9955-g".into()],
+            repair_round: 0,
+        },
+    );
+    let incomplete = render_clean(
+        &dropped_skel,
+        GlyphProvenance::ComponentAssembled {
+            parts: vec!["u53f7-g".into(), "u98df-g04".into()],
+        },
+    );
+
+    let cfg = QualityGateConfig::default();
+    let stats = StyleStats::default();
+
+    let ok_report = audit_glyph(&complete, Some(&full_skel), &stats, &cfg, cfg.max_local_retries);
+    assert!(
+        !ok_report.defects.iter().any(|d| d.kind == DefectKind::MissingComponent),
+        "complete 饕 must not report MissingComponent: {:?}",
+        ok_report.defects
+    );
+
+    let bad_report = audit_glyph(&incomplete, Some(&full_skel), &stats, &cfg, cfg.max_local_retries);
+    assert!(
+        bad_report.defects.iter().any(|d| d.kind == DefectKind::MissingComponent),
+        "饕 missing inline 虎 component must trigger MissingComponent even when placement_boxes have ink: {:?}",
+        bad_report.defects
+    );
+    assert!(!bad_report.passed_local_gate);
+    assert_eq!(bad_report.disposition, GlyphAuditDisposition::HardGlyph);
+}
+
+#[test]
+fn aligned_stroke_centerline_coverage_accepts_padded_shifted_calligraphy_and_catches_missing_bar() {
+    use llmfont_kage::{extract_skeleton, render_skeleton, ExpansionLimits, KageStyle};
+
+    let entries: BTreeMap<String, String> = [
+        ("u4e09-j", "1:0:0:25:39:175:39$1:0:0:42:99:158:99$1:0:0:14:163:186:163"),
+        ("u4e09-g", "99:0:0:0:0:200:200:u4e09-j"),
+        // Missing middle horizontal bar of 三!
+        ("u4e09-nomid", "1:0:0:25:39:175:39$1:0:0:14:163:186:163"),
+        ("u4e0a-j", "1:0:32:96:16:96:170$1:2:0:96:86:172:86$1:0:0:16:170:184:170"),
+        ("u4e0a-g", "99:0:0:0:0:200:200:u4e0a-j"),
+        ("u4e0b-j", "1:0:0:16:33:184:33$1:32:0:96:33:96:184$2:7:8:96:74:137:90:159:115"),
+        ("u4e0b-g", "99:0:0:0:0:200:200:u4e0b-j"),
+        ("u65e5-j", "1:12:13:46:32:46:168$1:2:2:46:32:154:32$1:22:23:154:32:154:168$1:2:2:46:98:154:98$1:2:2:46:168:154:168"),
+        ("u65e5-g", "99:0:0:0:0:200:200:u65e5-j"),
+        ("u6728-g", "1:0:0:18:62:182:62$1:0:0:100:15:100:186$2:32:7:85:62:70:132:14:164$2:7:0:110:62:132:128:179:155"),
+        ("u706b-g", "2:7:8:55:51:57:98:30:115$2:0:7:167:53:160:65:131:105$2:0:7:100:18:100:156:15:185$2:7:0:104:33:104:146:176:177"),
+        ("u571f-j", "1:0:0:35:85:165:85$1:32:32:100:20:100:168$1:0:0:15:168:185:168"),
+        ("u571f-g", "99:0:0:0:0:200:200:u571f-j"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let diag = llmfont_kage::IndexDiagnostics {
+        indexed_entries: entries.len(),
+        ..Default::default()
+    };
+    let idx = llmfont_kage::GlyphWikiIndex::from_entries(entries, diag);
+
+    let transform_calligraphic = |raw: &RawOutline, sx: f64, sy: f64, dx: f64, dy: f64| {
+        let cx = 500.0;
+        let cy = 380.0;
+        let xf = |p: Point| Point::new(cx + (p.x - cx) * sx + dx, cy + (p.y - cy) * sy + dy);
+        let contours = raw
+            .contours
+            .iter()
+            .map(|c| {
+                let segs = c
+                    .segments
+                    .iter()
+                    .map(|s| CubicSegment::new(xf(s.p0), xf(s.p1), xf(s.p2), xf(s.p3)))
+                    .collect();
+                CubicContour::new(segs)
+            })
+            .collect();
+        let shifted = RawOutline::new(raw.codepoint, contours, raw.fill_rule, raw.advance_width);
+        cleanup_outline(
+            &shifted,
+            GlyphProvenance::Generated {
+                model: "fvf-xl".into(),
+                refs: vec!["u6c38".into()],
+                repair_round: 0,
+            },
+            MetricsPolicy::PreserveMetrics {
+                advance_width: HAN_ADVANCE_WIDTH,
+            },
+            &CleanupConfig::default(),
+        )
+        .unwrap()
+    };
+
+    let cfg = QualityGateConfig::default();
+    let stats = StyleStats::default();
+
+    // Simulate calligraphic padding_ratio=0.10, compact vertical compression, and slight shift
+    // matching real 楷-多宝塔 三 and FlowVecFont 三/上/下/日/木/火/土.
+    for ch in ['三', '上', '下', '日', '木', '火', '土'] {
+        let skel = extract_skeleton(&idx, ch, GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+        let raw = render_skeleton(&skel, Some(ch), KageStyle::Gothic).unwrap();
+        let glyph = transform_calligraphic(&raw, 0.78, 0.62, 35.0, -30.0);
+        let rep = audit_glyph(&glyph, Some(&skel), &stats, &cfg, cfg.max_local_retries);
+        assert!(
+            !rep.defects.iter().any(|d| d.kind == DefectKind::MissingComponent),
+            "false positive MissingComponent on padded/shifted calligraphic `{ch}`: {:?}",
+            rep.defects
+        );
+    }
+
+    // Real defect: 三 missing its middle bar must still trigger MissingComponent.
+    let san_skel = extract_skeleton(&idx, '三', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    let nomid_skel = llmfont_kage::extract_skeleton_by_name(&idx, "u4e09-nomid", GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    let nomid_raw = render_skeleton(&nomid_skel, Some('三'), KageStyle::Gothic).unwrap();
+    let nomid = transform_calligraphic(&nomid_raw, 0.80, 0.80, 0.0, 0.0);
+    let nomid_rep = audit_glyph(&nomid, Some(&san_skel), &stats, &cfg, cfg.max_local_retries);
+    assert!(
+        nomid_rep.defects.iter().any(|d| d.kind == DefectKind::MissingComponent),
+        "三 missing middle bar must trigger MissingComponent: {:?}",
+        nomid_rep.defects
+    );
 }

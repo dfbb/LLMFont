@@ -154,12 +154,30 @@ pub struct StructuralSkeleton {
     pub aspect_ratio: f64,
     pub total_stroke_length: f64,
     pub stroke_density: f64,
+    #[serde(default)]
+    pub expected_connected_components: usize,
+    #[serde(default)]
+    pub top_level_inline_strokes: usize,
+    #[serde(default)]
+    pub has_valid_top_level_partition: bool,
     pub has_reliable_decomposition: bool,
     pub structural_basis_available: bool,
     pub subcomponent_japan_fallbacks: Vec<String>,
     pub explicit_japan_component_refs: Vec<String>,
     pub missing_pinned_versions: Vec<String>,
     pub missing_components: Vec<String>,
+}
+
+impl StructuralSkeleton {
+    /// Single source of truth determining whether Stage 3 / QA may safely dispatch
+    /// component-based reassembly for this skeleton (safely rejects legacy cached JSON
+    /// whose `#[serde(default)] has_valid_top_level_partition` deserializes to `false`).
+    pub fn can_reassemble_components(&self) -> bool {
+        self.has_reliable_decomposition
+            && self.has_valid_top_level_partition
+            && self.top_level_inline_strokes == 0
+            && !self.root_component_ids.is_empty()
+    }
 }
 
 /// Extract the **Structural Skeleton** for a Unicode codepoint using `standard` variant priority.
@@ -200,7 +218,7 @@ pub fn extract_skeleton_by_name(
         active_set.insert(entry.clone());
     }
 
-    let (strokes, component_tree) = expand_entry(
+    let (strokes, component_tree, top_level_inline_strokes) = expand_entry(
         index,
         &variant.final_name,
         standard,
@@ -240,10 +258,13 @@ pub fn extract_skeleton_by_name(
     }
 
     let layout = classify_layout(&component_tree);
+    let expected_connected_components = estimate_connected_components(&strokes);
+    let has_valid_top_level_partition = validate_top_level_partition(&component_tree);
     let structural_basis_available = state.missing_pinned_versions.is_empty()
         && state.missing_components.is_empty()
         && state.unsupported_transforms.is_empty();
-    let has_reliable_decomposition = !component_tree.is_empty() && structural_basis_available;
+    let has_reliable_decomposition =
+        has_valid_top_level_partition && top_level_inline_strokes == 0 && structural_basis_available;
 
     Ok(StructuralSkeleton {
         codepoint: None,
@@ -260,6 +281,9 @@ pub fn extract_skeleton_by_name(
         aspect_ratio,
         total_stroke_length,
         stroke_density,
+        expected_connected_components,
+        top_level_inline_strokes,
+        has_valid_top_level_partition,
         has_reliable_decomposition,
         structural_basis_available,
         subcomponent_japan_fallbacks: state.subcomponent_japan_fallbacks.into_iter().collect(),
@@ -326,7 +350,7 @@ fn expand_entry(
     active_stack: &mut Vec<String>,
     active_set: &mut HashSet<String>,
     state: &mut ExpandState,
-) -> KageResult<(Vec<ExpandedStroke>, Vec<ComponentNode>)> {
+) -> KageResult<(Vec<ExpandedStroke>, Vec<ComponentNode>, usize)> {
     if depth > state.limits.max_depth {
         return Err(KageError::DepthLimit {
             name: entry_name.to_string(),
@@ -347,12 +371,13 @@ fn expand_entry(
         } else {
             state.missing_components.insert(entry_name.to_string());
         }
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), 0));
     };
 
     let records = parse_kage_records(entry_name, raw)?;
     let mut strokes = Vec::new();
     let mut children = Vec::new();
+    let mut inline_strokes = 0usize;
 
     for rec in records {
         match rec {
@@ -371,6 +396,7 @@ fn expand_entry(
                         limit: state.limits.max_strokes,
                     });
                 }
+                inline_strokes += 1;
                 strokes.push(ExpandedStroke {
                     kind: prim.kind(),
                     primitive: prim,
@@ -494,7 +520,7 @@ fn expand_entry(
                 active_stack.push(resolved_name.clone());
                 active_set.insert(resolved_name.clone());
 
-                let (mut sub_strokes, sub_children) = expand_entry(
+                let (mut sub_strokes, sub_children, _) = expand_entry(
                     index,
                     &resolved_name,
                     standard,
@@ -537,7 +563,38 @@ fn expand_entry(
         }
     }
 
-    Ok((strokes, children))
+    Ok((strokes, children, inline_strokes))
+}
+
+fn validate_top_level_partition(roots: &[ComponentNode]) -> bool {
+    const MIN_COORD: f64 = -10.0;
+    const MAX_COORD: f64 = 210.0;
+    const MIN_EXTENT: f64 = 20.0;
+    const MAX_PAIR_IOU: f64 = 0.65;
+
+    if roots.is_empty() {
+        return false;
+    }
+    for node in roots {
+        let b = node.placement;
+        if !b.x1.is_finite() || !b.y1.is_finite() || !b.x2.is_finite() || !b.y2.is_finite() {
+            return false;
+        }
+        if b.x1 < MIN_COORD || b.y1 < MIN_COORD || b.x2 > MAX_COORD || b.y2 > MAX_COORD {
+            return false;
+        }
+        if (b.x2 - b.x1) < MIN_EXTENT || (b.y2 - b.y1) < MIN_EXTENT {
+            return false;
+        }
+    }
+    for i in 0..roots.len() {
+        for j in (i + 1)..roots.len() {
+            if roots[i].placement.iou(roots[j].placement) > MAX_PAIR_IOU {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn apply_transform(strokes: &mut [ExpandedStroke], t: &TransformRecord) -> bool {
@@ -751,4 +808,152 @@ fn root_box_overlap(a: &StructuralSkeleton, b: &StructuralSkeleton) -> f64 {
     };
     0.5 * (avg_best(&a.component_tree, &b.component_tree)
         + avg_best(&b.component_tree, &a.component_tree))
+}
+
+/// Stroke-width proximity tolerance (in KAGE `200×200` units) for merging intersecting or
+/// touching strokes into a single connected component.
+pub const STROKE_CONNECT_TOL: f64 = 6.0;
+
+/// Flatten a KAGE stroke primitive into its rendered centerline polyline in `200×200` space.
+pub fn stroke_centerline(primitive: &StrokePrimitive) -> Vec<[f64; 2]> {
+    const K_MAGE: f64 = 10.0;
+    let mut pts = Vec::new();
+    for seg in crate::renderer::stroke_centerline_segments(primitive, K_MAGE) {
+        if pts.is_empty() {
+            pts.extend(seg);
+        } else {
+            pts.extend(seg.into_iter().skip(1));
+        }
+    }
+    pts
+}
+
+/// Count connected stroke clusters in KAGE `200×200` space under `STROKE_CONNECT_TOL`.
+pub fn estimate_connected_components(strokes: &[ExpandedStroke]) -> usize {
+    let polylines: Vec<Vec<[f64; 2]>> = strokes
+        .iter()
+        .map(|s| stroke_centerline(&s.primitive))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let n = polylines.len();
+    if n <= 1 {
+        return n;
+    }
+
+    let boxes: Vec<PlacementBox> = polylines
+        .iter()
+        .map(|pts| polyline_bbox(pts))
+        .collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+
+    let tol_sq = STROKE_CONNECT_TOL * STROKE_CONNECT_TOL;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if boxes_distance_sq(boxes[i], boxes[j]) > tol_sq {
+                continue;
+            }
+            let ri = find(&mut parent, i);
+            let rj = find(&mut parent, j);
+            if ri == rj {
+                continue;
+            }
+            if polylines_within_tol_sq(&polylines[i], &polylines[j], tol_sq) {
+                parent[rj] = ri;
+            }
+        }
+    }
+
+    let mut roots = HashSet::new();
+    for i in 0..n {
+        roots.insert(find(&mut parent, i));
+    }
+    roots.len()
+}
+
+fn polyline_bbox(pts: &[[f64; 2]]) -> PlacementBox {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in pts {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    PlacementBox::new(min_x, min_y, max_x, max_y)
+}
+
+fn boxes_distance_sq(a: PlacementBox, b: PlacementBox) -> f64 {
+    let dx = (a.x1 - b.x2).max(b.x1 - a.x2).max(0.0);
+    let dy = (a.y1 - b.y2).max(b.y1 - a.y2).max(0.0);
+    dx * dx + dy * dy
+}
+
+fn polylines_within_tol_sq(a: &[[f64; 2]], b: &[[f64; 2]], tol_sq: f64) -> bool {
+    if a.len() == 1 && b.len() == 1 {
+        return pt_dist_sq(a[0], b[0]) <= tol_sq;
+    }
+    if a.len() == 1 {
+        return b.windows(2).any(|w| point_to_seg_dist_sq(a[0], w[0], w[1]) <= tol_sq);
+    }
+    if b.len() == 1 {
+        return a.windows(2).any(|w| point_to_seg_dist_sq(b[0], w[0], w[1]) <= tol_sq);
+    }
+    for wa in a.windows(2) {
+        for wb in b.windows(2) {
+            if seg_to_seg_dist_sq(wa[0], wa[1], wb[0], wb[1]) <= tol_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pt_dist_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    dx * dx + dy * dy
+}
+
+fn point_to_seg_dist_sq(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-12 {
+        return pt_dist_sq(p, a);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj = [a[0] + abx * t, a[1] + aby * t];
+    pt_dist_sq(p, proj)
+}
+
+fn seg_to_seg_dist_sq(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> f64 {
+    if segments_intersect(a1, a2, b1, b2) {
+        return 0.0;
+    }
+    point_to_seg_dist_sq(a1, b1, b2)
+        .min(point_to_seg_dist_sq(a2, b1, b2))
+        .min(point_to_seg_dist_sq(b1, a1, a2))
+        .min(point_to_seg_dist_sq(b2, a1, a2))
+}
+
+fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn segments_intersect(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> bool {
+    let o1 = orient(a1, a2, b1);
+    let o2 = orient(a1, a2, b2);
+    let o3 = orient(b1, b2, a1);
+    let o4 = orient(b1, b2, a2);
+    ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
 }

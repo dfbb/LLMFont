@@ -25,4 +25,4 @@ pub use glyph::{
 };
 pub use raster::{rasterize_contours, rasterize_glyph, rasterize_outline, GrayBitmap, RasterOptions};
 pub use repair::RepairDirective;
-pub use svg::{parse_svg, KangxiSvgIndex};
+pub use svg::{parse_generative_svg, parse_svg, parse_svg_with_mode, KangxiSvgIndex, SvgParseMode};

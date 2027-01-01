@@ -376,6 +376,17 @@ pub struct FlowModel {
     proj_b: Array,
 }
 
+/// Deterministic SplitMix64 per-codepoint seed derivation ensuring `B=1` and any `B=N`
+/// micro-batch slot draw identical initial Gaussian noise for `(seed, codepoint)`.
+pub fn mix64_seed(seed: u64, codepoint: char) -> u64 {
+    let mut z = seed
+        .wrapping_add((codepoint as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 impl FlowModel {
     /// Load `FlowModel` weights from any `llmfont_mlx::TensorSource` (`.ckpt`, `.safetensors`, or in-memory).
     pub fn from_source(source: &mut dyn TensorSource, cfg: FlowConfig) -> GenResult<Self> {
@@ -572,6 +583,67 @@ impl FlowModel {
         char_refs: &Array,
         sampling: &SamplingConfig,
     ) -> GenResult<Array> {
+        let key = Array::random_key(sampling.seed)?;
+        let b = style_refs.shape().first().copied().unwrap_or(0);
+        let init_noise = Array::random_normal(
+            &[b, self.cfg.num_latent_tokens, self.cfg.latent_dim],
+            DType::Float32,
+            0.0,
+            1.0,
+            Some(&key),
+        )?;
+        self.sample_latents_from_noise(style_refs, char_refs, sampling, init_noise)
+    }
+
+    /// Run Euler flow-matching sampling with independent per-item seeds so every batch slot
+    /// produces the exact same initial noise `z_0` as a standalone `B=1` call.
+    pub fn sample_latents_with_seeds(
+        &self,
+        style_refs: &Array,
+        char_refs: &Array,
+        sampling: &SamplingConfig,
+        seeds: &[u64],
+    ) -> GenResult<Array> {
+        let b = style_refs.shape().first().copied().unwrap_or(0);
+        if seeds.len() != b {
+            return Err(GenError::InvalidConfig(format!(
+                "seeds len {} does not match batch size {b}",
+                seeds.len()
+            )));
+        }
+        let init_noise = if b == 1 {
+            let key = Array::random_key(seeds[0])?;
+            Array::random_normal(
+                &[1, self.cfg.num_latent_tokens, self.cfg.latent_dim],
+                DType::Float32,
+                0.0,
+                1.0,
+                Some(&key),
+            )?
+        } else {
+            let mut slices = Vec::with_capacity(b);
+            for &s in seeds {
+                let key = Array::random_key(s)?;
+                slices.push(Array::random_normal(
+                    &[1, self.cfg.num_latent_tokens, self.cfg.latent_dim],
+                    DType::Float32,
+                    0.0,
+                    1.0,
+                    Some(&key),
+                )?);
+            }
+            Array::concatenate(&slices, 0)?
+        };
+        self.sample_latents_from_noise(style_refs, char_refs, sampling, init_noise)
+    }
+
+    fn sample_latents_from_noise(
+        &self,
+        style_refs: &Array,
+        char_refs: &Array,
+        sampling: &SamplingConfig,
+        mut sample: Array,
+    ) -> GenResult<Array> {
         let shape = style_refs.shape();
         if shape.len() != 4
             || shape[1] != self.cfg.num_references
@@ -584,14 +656,6 @@ impl FlowModel {
             )));
         }
         let b = shape[0];
-        let key = Array::random_key(sampling.seed)?;
-        let mut sample = Array::random_normal(
-            &[b, self.cfg.num_latent_tokens, self.cfg.latent_dim],
-            DType::Float32,
-            0.0,
-            1.0,
-            Some(&key),
-        )?;
 
         let mut scheduler =
             FlowMatchEulerDiscreteScheduler::new(self.cfg.num_train_timesteps, self.cfg.shift)?;

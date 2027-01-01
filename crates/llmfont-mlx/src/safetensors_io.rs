@@ -112,12 +112,18 @@ struct MappedShard {
     tensors: BTreeMap<String, ShardTensorLoc>,
 }
 
-fn map_and_validate_shard(
+struct ValidatedShardHeader {
+    data_start: u64,
+    metadata: BTreeMap<String, String>,
+    tensors: BTreeMap<String, ShardTensorLoc>,
+}
+
+fn read_and_validate_shard_header(
+    file: &mut File,
     path: &Path,
     shard_idx: usize,
     limits: &CheckpointLimits,
-) -> MlxResult<MappedShard> {
-    let file = File::open(path)?;
+) -> MlxResult<ValidatedShardHeader> {
     let file_len = file.metadata()?.len();
     if file_len < 8 {
         return Err(MlxError::Safetensors(format!(
@@ -125,13 +131,9 @@ fn map_and_validate_shard(
             path.display()
         )));
     }
-    // Safety: read-only memory mapping of immutable shard file; bounds validated before every slice.
-    let mmap = unsafe { Mmap::map(&file)? };
-    let header_len = u64::from_le_bytes(
-        mmap[..8]
-            .try_into()
-            .map_err(|_| MlxError::Safetensors("failed reading header length".into()))?,
-    );
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf);
     if header_len > limits.max_safetensors_header_bytes {
         return Err(MlxError::Safetensors(format!(
             "safetensors header ({header_len} bytes) exceeds limit ({})",
@@ -149,8 +151,10 @@ fn map_and_validate_shard(
     }
     let data_len = file_len - data_start;
 
+    let mut header_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut header_bytes)?;
     let header_json: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&mmap[8..data_start as usize])
+        serde_json::from_slice(&header_bytes)
             .map_err(|e| MlxError::Safetensors(format!("invalid safetensors header JSON: {e}")))?;
 
     let mut metadata = BTreeMap::new();
@@ -247,12 +251,35 @@ fn map_and_validate_shard(
         prev_end = e;
     }
 
-    Ok(MappedShard {
-        mmap,
+    Ok(ValidatedShardHeader {
         data_start,
         metadata,
         tensors,
     })
+}
+
+fn map_and_validate_shard(
+    path: &Path,
+    shard_idx: usize,
+    limits: &CheckpointLimits,
+) -> MlxResult<MappedShard> {
+    let mut file = File::open(path)?;
+    let header = read_and_validate_shard_header(&mut file, path, shard_idx, limits)?;
+    // Safety: read-only memory mapping of immutable shard file; bounds validated before every slice.
+    let mmap = unsafe { Mmap::map(&file)? };
+    Ok(MappedShard {
+        mmap,
+        data_start: header.data_start,
+        metadata: header.metadata,
+        tensors: header.tensors,
+    })
+}
+
+/// Summary returned by [`SafetensorsAsset::verify_metadata_only`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSafetensorsMetadata {
+    pub shard_count: usize,
+    pub tensor_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,6 +297,61 @@ pub struct SafetensorsAsset {
 }
 
 impl SafetensorsAsset {
+    /// O(1) metadata validation: parses and checks the index JSON (if sharded), every shard's
+    /// full `8 + header_len` JSON header, tensor dtype/shape/offset bounds (no overlap, within
+    /// file length), and shard presence without mapping or reading tensor payload bytes.
+    pub fn verify_metadata_only(path: impl AsRef<Path>) -> MlxResult<VerifiedSafetensorsMetadata> {
+        Self::verify_metadata_only_with_limits(path.as_ref(), &CheckpointLimits::default())
+    }
+
+    pub(crate) fn verify_metadata_only_with_limits(
+        path: &Path,
+        limits: &CheckpointLimits,
+    ) -> MlxResult<VerifiedSafetensorsMetadata> {
+        match resolve_asset_files(path, limits)? {
+            ResolvedAssetFiles::Single(resolved) => {
+                let mut file = File::open(&resolved)?;
+                let header = read_and_validate_shard_header(&mut file, &resolved, 0, limits)?;
+                Ok(VerifiedSafetensorsMetadata {
+                    shard_count: 1,
+                    tensor_count: header.tensors.len(),
+                })
+            }
+            ResolvedAssetFiles::Sharded {
+                index_bytes,
+                base_dir,
+                shard_names,
+                ..
+            } => {
+                let idx: SafetensorsIndex = serde_json::from_slice(&index_bytes)
+                    .map_err(|e| MlxError::Safetensors(format!("invalid index JSON: {e}")))?;
+                if idx.weight_map.is_empty() {
+                    return Err(MlxError::Safetensors("weight_map must not be empty".into()));
+                }
+                let mut shard_headers: HashMap<String, ValidatedShardHeader> = HashMap::new();
+                for (shard_idx, shard_name) in shard_names.iter().enumerate() {
+                    let shard_path = base_dir.join(shard_name);
+                    let mut file = File::open(&shard_path)?;
+                    let header =
+                        read_and_validate_shard_header(&mut file, &shard_path, shard_idx, limits)?;
+                    shard_headers.insert(shard_name.clone(), header);
+                }
+                for (tensor_name, shard_name) in &idx.weight_map {
+                    let header = &shard_headers[shard_name];
+                    if !header.tensors.contains_key(tensor_name) {
+                        return Err(MlxError::Safetensors(format!(
+                            "tensor {tensor_name:?} listed in weight_map but missing from shard {shard_name:?}"
+                        )));
+                    }
+                }
+                Ok(VerifiedSafetensorsMetadata {
+                    shard_count: shard_names.len(),
+                    tensor_count: idx.weight_map.len(),
+                })
+            }
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> MlxResult<Self> {
         Self::open_with_limits(path, &CheckpointLimits::default())
     }
@@ -648,15 +730,37 @@ fn sha256_file_streaming(path: &Path) -> MlxResult<(u64, String)> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-/// Computes a full content SHA-256 identity covering single files or sharded `.index.json` + all shards.
-pub fn compute_asset_hash(path: impl AsRef<Path>) -> MlxResult<String> {
-    compute_asset_hash_with_limits(path.as_ref(), &CheckpointLimits::default())
+const FINGERPRINT_HEADER_BYTES: u64 = 64 * 1024;
+
+/// Fast metadata + bounded-header fingerprint (`size + mtime_ns + header_sha256`)
+/// for `<5ms` cache-hit preflight checks before triggering full SHA-256 verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFingerprint {
+    pub name: String,
+    pub size: u64,
+    pub mtime_ns: u128,
+    pub header_sha256: String,
 }
 
-pub(crate) fn compute_asset_hash_with_limits(
-    path: &Path,
-    limits: &CheckpointLimits,
-) -> MlxResult<String> {
+/// Fast fingerprint covering a single asset file or a sharded `.index.json` and all shards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetFingerprint {
+    /// `"single"` or `"sharded"`.
+    pub kind: String,
+    pub files: Vec<FileFingerprint>,
+}
+
+enum ResolvedAssetFiles {
+    Single(PathBuf),
+    Sharded {
+        index_path: PathBuf,
+        index_bytes: Vec<u8>,
+        base_dir: PathBuf,
+        shard_names: Vec<String>,
+    },
+}
+
+fn resolve_asset_files(path: &Path, limits: &CheckpointLimits) -> MlxResult<ResolvedAssetFiles> {
     let resolved = if path.is_dir() {
         let idx = path.join("model.safetensors.index.json");
         if idx.exists() {
@@ -673,40 +777,222 @@ pub(crate) fn compute_asset_hash_with_limits(
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.ends_with(".index.json"))
     {
-        let raw = read_file_bounded(
+        let index_bytes = read_file_bounded(
             &resolved,
             limits.max_safetensors_header_bytes,
             "safetensors index JSON",
         )?;
-        let idx: SafetensorsIndex = serde_json::from_slice(&raw)
+        let idx: SafetensorsIndex = serde_json::from_slice(&index_bytes)
             .map_err(|e| MlxError::Safetensors(format!("invalid index JSON: {e}")))?;
         let base_dir = resolved
             .parent()
-            .ok_or_else(|| MlxError::Safetensors("index path has no parent directory".into()))?;
+            .ok_or_else(|| MlxError::Safetensors("index path has no parent directory".into()))?
+            .to_path_buf();
         let mut shard_names: Vec<String> = idx.weight_map.values().cloned().collect();
         shard_names.sort();
         shard_names.dedup();
-        let mut combined = Sha256::new();
-        combined.update(b"llmfont-sharded-safetensors-v1\n");
-        combined.update((raw.len() as u64).to_le_bytes());
-        combined.update(&raw);
+        for name in &shard_names {
+            validate_shard_filename(name)?;
+        }
+        Ok(ResolvedAssetFiles::Sharded {
+            index_path: resolved,
+            index_bytes,
+            base_dir,
+            shard_names,
+        })
+    } else {
+        Ok(ResolvedAssetFiles::Single(resolved))
+    }
+}
+
+fn sha256_file_prefix(path: &Path, max_bytes: u64) -> MlxResult<String> {
+    let file = File::open(path)?;
+    let mut reader = file.take(max_bytes);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn compute_file_fingerprint_named(path: &Path, name: String) -> MlxResult<FileFingerprint> {
+    let meta = fs::metadata(path)?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| {
+            MlxError::Safetensors(format!(
+                "file mtime precedes UNIX_EPOCH for {}: {e}",
+                path.display()
+            ))
+        })?
+        .as_nanos();
+    let header_sha256 = sha256_file_prefix(path, FINGERPRINT_HEADER_BYTES)?;
+    Ok(FileFingerprint {
+        name,
+        size,
+        mtime_ns,
+        header_sha256,
+    })
+}
+
+/// Computes a fast (`size + mtime_ns + first 64 KiB SHA-256`) fingerprint for any single file.
+pub fn compute_file_fingerprint(path: impl AsRef<Path>) -> MlxResult<FileFingerprint> {
+    let path = path.as_ref();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| MlxError::Safetensors(format!("invalid UTF-8 file name: {}", path.display())))?
+        .to_string();
+    compute_file_fingerprint_named(path, name)
+}
+
+/// Computes a fast fingerprint covering a single asset file or a sharded `.index.json` + all shards.
+pub fn compute_asset_fingerprint(path: impl AsRef<Path>) -> MlxResult<AssetFingerprint> {
+    compute_asset_fingerprint_with_limits(path.as_ref(), &CheckpointLimits::default())
+}
+
+pub(crate) fn compute_asset_fingerprint_with_limits(
+    path: &Path,
+    limits: &CheckpointLimits,
+) -> MlxResult<AssetFingerprint> {
+    match resolve_asset_files(path, limits)? {
+        ResolvedAssetFiles::Single(resolved) => Ok(AssetFingerprint {
+            kind: "single".into(),
+            files: vec![compute_file_fingerprint(&resolved)?],
+        }),
+        ResolvedAssetFiles::Sharded {
+            index_path,
+            index_bytes,
+            base_dir,
+            shard_names,
+        } => {
+            let mut files = Vec::with_capacity(1 + shard_names.len());
+            let idx_name = index_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    MlxError::Safetensors(format!(
+                        "invalid UTF-8 index file name: {}",
+                        index_path.display()
+                    ))
+                })?
+                .to_string();
+            let idx_meta = fs::metadata(&index_path)?;
+            let idx_mtime_ns = idx_meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| {
+                    MlxError::Safetensors(format!(
+                        "file mtime precedes UNIX_EPOCH for {}: {e}",
+                        index_path.display()
+                    ))
+                })?
+                .as_nanos();
+            // Hash the full index JSON (typically ~100 KB, already read & bounded above).
+            files.push(FileFingerprint {
+                name: idx_name,
+                size: idx_meta.len(),
+                mtime_ns: idx_mtime_ns,
+                header_sha256: hex::encode(Sha256::digest(&index_bytes)),
+            });
+            for name in shard_names {
+                let shard_path = base_dir.join(&name);
+                files.push(compute_file_fingerprint_named(&shard_path, name)?);
+            }
+            Ok(AssetFingerprint {
+                kind: "sharded".into(),
+                files,
+            })
+        }
+    }
+}
+
+/// Computes a full content SHA-256 identity covering single files or sharded `.index.json` + all shards.
+/// Multi-shard digests are computed in parallel across scoped OS threads (capped at
+/// `available_parallelism`) and folded in deterministic sorted shard-name order.
+pub fn compute_asset_hash(path: impl AsRef<Path>) -> MlxResult<String> {
+    compute_asset_hash_with_limits(path.as_ref(), &CheckpointLimits::default())
+}
+
+fn hash_shards_parallel(base_dir: &Path, shard_names: &[String]) -> MlxResult<Vec<(u64, String)>> {
+    if shard_names.len() <= 1 {
+        let mut out = Vec::with_capacity(shard_names.len());
         for name in shard_names {
-            validate_shard_filename(&name)?;
-            let (len, digest) = sha256_file_streaming(&base_dir.join(&name))?;
-            combined.update(name.as_bytes());
-            combined.update(b"\n");
+            out.push(sha256_file_streaming(&base_dir.join(name))?);
+        }
+        return Ok(out);
+    }
+
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let workers = shard_names.len().min(max_workers);
+    let chunk_size = shard_names.len().div_ceil(workers);
+    let mut results: Vec<Option<MlxResult<(u64, String)>>> =
+        (0..shard_names.len()).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        for (name_chunk, res_chunk) in shard_names
+            .chunks(chunk_size)
+            .zip(results.chunks_mut(chunk_size))
+        {
+            scope.spawn(move || {
+                for (name, slot) in name_chunk.iter().zip(res_chunk.iter_mut()) {
+                    *slot = Some(sha256_file_streaming(&base_dir.join(name)));
+                }
+            });
+        }
+    });
+
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.expect("every shard slot populated by worker thread")
+        })
+        .collect()
+}
+
+pub(crate) fn compute_asset_hash_with_limits(
+    path: &Path,
+    limits: &CheckpointLimits,
+) -> MlxResult<String> {
+    match resolve_asset_files(path, limits)? {
+        ResolvedAssetFiles::Sharded {
+            index_bytes,
+            base_dir,
+            shard_names,
+            ..
+        } => {
+            let shard_hashes = hash_shards_parallel(&base_dir, &shard_names)?;
+            let mut combined = Sha256::new();
+            combined.update(b"llmfont-sharded-safetensors-v1\n");
+            combined.update((index_bytes.len() as u64).to_le_bytes());
+            combined.update(&index_bytes);
+            for (name, (len, digest)) in shard_names.iter().zip(shard_hashes) {
+                combined.update(name.as_bytes());
+                combined.update(b"\n");
+                combined.update(len.to_le_bytes());
+                combined.update(digest.as_bytes());
+                combined.update(b"\n");
+            }
+            Ok(hex::encode(combined.finalize()))
+        }
+        ResolvedAssetFiles::Single(resolved) => {
+            let (len, digest) = sha256_file_streaming(&resolved)?;
+            let mut combined = Sha256::new();
+            combined.update(b"llmfont-single-asset-v1\n");
             combined.update(len.to_le_bytes());
             combined.update(digest.as_bytes());
-            combined.update(b"\n");
+            Ok(hex::encode(combined.finalize()))
         }
-        Ok(hex::encode(combined.finalize()))
-    } else {
-        let (len, digest) = sha256_file_streaming(&resolved)?;
-        let mut combined = Sha256::new();
-        combined.update(b"llmfont-single-asset-v1\n");
-        combined.update(len.to_le_bytes());
-        combined.update(digest.as_bytes());
-        Ok(hex::encode(combined.finalize()))
     }
 }
 

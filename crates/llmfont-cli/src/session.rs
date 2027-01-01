@@ -13,8 +13,8 @@ use crate::cache::ContentAddressedCache;
 use crate::error::{CliError, CliResult};
 use crate::store::{
     AssetRecord, AstraAuditRecord, AstraAuditStatus, AstraBudgetSnapshot, GlyphCheckpoint,
-    GlyphPath, GlyphStage, RecoveryStats, StatusSnapshot, WorkspaceConfig, WorkspaceOverrides,
-    WorkspaceStore,
+    GlyphPath, GlyphStage, RecoveryStats, SampleOutcomeCommit, StatusSnapshot, WorkspaceConfig,
+    WorkspaceOverrides, WorkspaceStore,
 };
 
 /// Result of checking whether a Sample Glyph can be reused from cache or needs extraction.
@@ -196,6 +196,24 @@ impl WorkspaceSession {
 
     pub fn load_all_sample_warnings(&self) -> CliResult<Vec<(char, Vec<String>)>> {
         self.store.load_all_sample_warnings()
+    }
+
+    pub fn persist_sample_warnings_batch(
+        &mut self,
+        items: &[(char, Vec<String>)],
+    ) -> CliResult<()> {
+        self.store.persist_sample_warnings_batch(items)
+    }
+
+    pub fn has_valid_missing_cache(&self, ch: char, eff_key: &str) -> CliResult<bool> {
+        self.store.has_valid_missing_cache(&self.cache, ch, eff_key)
+    }
+
+    pub fn commit_sample_outcomes_batch(
+        &mut self,
+        items: &[SampleOutcomeCommit],
+    ) -> CliResult<Vec<(char, Option<CanonicalGlyph>)>> {
+        self.store.commit_sample_outcomes_batch(&self.cache, items)
     }
 
     pub fn load_compilable_glyphs(&self) -> CliResult<(Vec<CanonicalGlyph>, usize)> {

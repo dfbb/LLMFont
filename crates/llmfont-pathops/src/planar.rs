@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use kurbo::{CubicBez, Line, ParamCurve, ParamCurveNearest, PathSeg, Point as KPoint, Shape};
+use kurbo::{
+    CubicBez, Line, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathSeg, Point as KPoint, Shape,
+};
 use llmfont_core::{CubicContour, CubicSegment, FillRule, Point, MIN_CONTOUR_AREA};
 
 use crate::geometry::{from_kurbo_cubic, is_point_degenerate, is_straight, split_cubic_monotone};
@@ -116,11 +118,17 @@ impl VertexTable {
     }
 }
 
-/// Re-anchor a cubic curve to new endpoints `(new_p0, new_p3)` keeping tangent shape steady.
+/// Re-anchor a cubic curve to new endpoints `(new_p0, new_p3)` keeping tangent shape steady
+/// and preserving linearity when endpoints shift on short snapped edges.
 fn reanchor_cubic(c: CubicBez, new_p0: KPoint, new_p3: KPoint) -> CubicBez {
     let dp0 = new_p0 - c.p0;
     let dp3 = new_p3 - c.p3;
-    CubicBez::new(new_p0, c.p1 + dp0, c.p2 + dp3, new_p3)
+    CubicBez::new(
+        new_p0,
+        c.p1 + dp0 * (2.0 / 3.0) + dp3 * (1.0 / 3.0),
+        c.p2 + dp0 * (1.0 / 3.0) + dp3 * (2.0 / 3.0),
+        new_p3,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -365,25 +373,74 @@ fn check_cubic_overlap(a: CubicBez, b: CubicBez) -> Option<Vec<IntersectionPair>
 }
 
 fn refine_pair(a: CubicBez, b: CubicBez, mut ta: f64, mut tb: f64) -> (f64, f64, f64) {
+    let da_curve = a.deriv();
+    let db_curve = b.deriv();
+    let mut best_ta = ta;
+    let mut best_tb = tb;
     let mut best_d = a.eval(ta).distance(b.eval(tb));
+
+    // Quadratic-convergence 2D Newton-Raphson on F(ta, tb) = a(ta) - b(tb) = 0.
+    // Handles shallow calligraphy crossings where alternating nearest-point stalls.
     for _ in 0..16 {
+        if best_d < 1e-12 {
+            break;
+        }
+        let pa = a.eval(ta);
+        let pb = b.eval(tb);
+        let fx = pa.x - pb.x;
+        let fy = pa.y - pb.y;
+        let da = da_curve.eval(ta);
+        let db = db_curve.eval(tb);
+        // J = [[da.x, -db.x], [da.y, -db.y]]
+        let det = -da.x * db.y + da.y * db.x;
+        if det.abs() > 1e-12 {
+            let dta = (fx * db.y - fy * db.x) / det;
+            let dtb = (da.y * fx - da.x * fy) / det;
+            let cur_d = fx.hypot(fy);
+            let mut alpha = 1.0f64;
+            let mut improved = false;
+            while alpha >= 1.0 / 16.0 {
+                let nta = (ta + alpha * dta).clamp(0.0, 1.0);
+                let ntb = (tb + alpha * dtb).clamp(0.0, 1.0);
+                let nd = a.eval(nta).distance(b.eval(ntb));
+                if nd < cur_d {
+                    ta = nta;
+                    tb = ntb;
+                    if nd < best_d {
+                        best_d = nd;
+                        best_ta = ta;
+                        best_tb = tb;
+                    }
+                    improved = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if improved {
+                continue;
+            }
+        }
+        // Fallback: alternating orthogonal projection (handles exact tangency where det -> 0).
         let nb = b.nearest(a.eval(ta), 1e-10);
         let d1 = nb.distance_sq.sqrt();
         if d1 < best_d {
             best_d = d1;
             tb = nb.t.clamp(0.0, 1.0);
+            best_ta = ta;
+            best_tb = tb;
         }
         let na = a.nearest(b.eval(tb), 1e-10);
         let d2 = na.distance_sq.sqrt();
         if d2 < best_d {
             best_d = d2;
             ta = na.t.clamp(0.0, 1.0);
-        }
-        if best_d < 1e-12 {
+            best_ta = ta;
+            best_tb = tb;
+        } else if d1 >= best_d {
             break;
         }
     }
-    (ta, tb, best_d)
+    (best_ta, best_tb, best_d)
 }
 
 fn cluster_pairs(a: CubicBez, b: CubicBez, raw: Vec<(f64, f64)>) -> Vec<IntersectionPair> {
@@ -921,10 +978,20 @@ fn build_split_segments(
                     diagnostics: diagnostics(contours, fill_rule, "build_split_segments"),
                 })?;
             for pair in pairs {
-                if pair.t_a > MONOTONE_T_TOL && pair.t_a < 1.0 - MONOTONE_T_TOL {
+                let ca = segs[aid].curve;
+                if pair.t_a > 0.0
+                    && pair.t_a < 1.0
+                    && ca.eval(pair.t_a).distance(ca.p0) > VERTEX_SNAP_TOL * 0.25
+                    && ca.eval(pair.t_a).distance(ca.p3) > VERTEX_SNAP_TOL * 0.25
+                {
                     splits[aid].push(pair.t_a);
                 }
-                if pair.t_b > MONOTONE_T_TOL && pair.t_b < 1.0 - MONOTONE_T_TOL {
+                let cb = cur.curve;
+                if pair.t_b > 0.0
+                    && pair.t_b < 1.0
+                    && cb.eval(pair.t_b).distance(cb.p0) > VERTEX_SNAP_TOL * 0.25
+                    && cb.eval(pair.t_b).distance(cb.p3) > VERTEX_SNAP_TOL * 0.25
+                {
                     splits[idx].push(pair.t_b);
                 }
             }
@@ -938,11 +1005,11 @@ fn build_split_segments(
         let mut kept: Vec<f64> = Vec::with_capacity(ts.len());
         for t in ts {
             if let Some(&prev) = kept.last() {
-                if (t - prev) <= MONOTONE_T_TOL {
+                if t == prev {
                     continue;
                 }
-                if seg.curve.eval(t).distance(seg.curve.eval(prev)) <= VERTEX_SNAP_TOL * 0.25
-                    && t < 1.0 - MONOTONE_T_TOL
+                if t < 1.0
+                    && seg.curve.eval(t).distance(seg.curve.eval(prev)) <= VERTEX_SNAP_TOL * 0.25
                 {
                     continue;
                 }
@@ -994,8 +1061,8 @@ fn split_edges_at_vertices(pieces: Vec<CubicBez>, vtable: &mut VertexTable) -> V
                             }
                             let nr = c.nearest(pt, 1e-6);
                             if nr.distance_sq <= VERTEX_SNAP_TOL * VERTEX_SNAP_TOL
-                                && nr.t > MONOTONE_T_TOL
-                                && nr.t < 1.0 - MONOTONE_T_TOL
+                                && nr.t > 0.0
+                                && nr.t < 1.0
                             {
                                 ts.push(nr.t);
                             }
@@ -1013,8 +1080,8 @@ fn split_edges_at_vertices(pieces: Vec<CubicBez>, vtable: &mut VertexTable) -> V
                 }
                 let nr = c.nearest(pt, 1e-6);
                 if nr.distance_sq <= VERTEX_SNAP_TOL * VERTEX_SNAP_TOL
-                    && nr.t > MONOTONE_T_TOL
-                    && nr.t < 1.0 - MONOTONE_T_TOL
+                    && nr.t > 0.0
+                    && nr.t < 1.0
                 {
                     ts.push(nr.t);
                 }
@@ -1025,15 +1092,29 @@ fn split_edges_at_vertices(pieces: Vec<CubicBez>, vtable: &mut VertexTable) -> V
             continue;
         }
         ts.sort_by(f64::total_cmp);
-        ts.push(1.0);
-        let mut prev = 0.0;
+        let mut kept = vec![0.0];
         for t in ts {
-            if t - prev > MONOTONE_T_TOL {
-                let sub = c.subsegment(prev..t);
-                if !is_point_degenerate(sub, ZERO_LEN_TOL) {
-                    out.push(sub);
+            if t <= 0.0 || t >= 1.0 {
+                continue;
+            }
+            let pt = c.eval(t);
+            if pt.distance(c.p0) <= VERTEX_SNAP_TOL * 0.25
+                || pt.distance(c.p3) <= VERTEX_SNAP_TOL * 0.25
+            {
+                continue;
+            }
+            if let Some(&prev) = kept.last() {
+                if pt.distance(c.eval(prev)) <= VERTEX_SNAP_TOL * 0.25 {
+                    continue;
                 }
-                prev = t;
+            }
+            kept.push(t);
+        }
+        kept.push(1.0);
+        for w in kept.windows(2) {
+            let sub = c.subsegment(w[0]..w[1]);
+            if !is_point_degenerate(sub, ZERO_LEN_TOL) {
+                out.push(sub);
             }
         }
     }
@@ -1059,6 +1140,71 @@ pub fn boolean_union(
         return Err(PathOpsError::EmptyOutline);
     }
 
+    let first_err = match boolean_union_core(contours, fill_rule) {
+        Ok(res) => return Ok(res),
+        Err(err) => err,
+    };
+
+    // Never mask subdivision-budget exhaustion on pathological cubic inputs.
+    if !matches!(
+        &first_err,
+        PathOpsError::Degeneracy { diagnostics, .. }
+            if matches!(
+                diagnostics.stage.as_str(),
+                "winding_bfs" | "planar_faces" | "boundary_trace"
+            )
+    ) {
+        return Err(first_err);
+    }
+
+    // Deterministic sub-0.005-UPM rigid per-contour micro-shift breaks near-tangent
+    // inter-contour degeneracies while preserving intra-contour shape (<< 1/200 of i16 unit).
+    for eps in [1e-4, 5e-4, 1.5e-3, 4e-3] {
+        let perturbed = perturb_contours_deterministic(contours, eps);
+        if let Ok(res) = boolean_union_core(&perturbed, fill_rule) {
+            if is_clean_union_result(&res) {
+                return Ok(res);
+            }
+        }
+    }
+
+    Err(first_err)
+}
+
+fn perturb_contours_deterministic(contours: &[CubicContour], eps: f64) -> Vec<CubicContour> {
+    contours
+        .iter()
+        .enumerate()
+        .map(|(ci, contour)| {
+            // Skip contour 0 so single-contour outlines stay completely unshifted.
+            if ci == 0 {
+                return contour.clone();
+            }
+            let angle = (ci as f64) * 2.399_963_229_728_653; // golden angle radians
+            let dx = eps * angle.cos();
+            let dy = eps * angle.sin();
+            let shift = |p: Point| Point::new(p.x + dx, p.y + dy);
+            let segs = contour
+                .segments
+                .iter()
+                .map(|s| CubicSegment::new(shift(s.p0), shift(s.p1), shift(s.p2), shift(s.p3)))
+                .collect();
+            CubicContour::new(segs)
+        })
+        .collect()
+}
+
+fn is_clean_union_result(contours: &[CubicContour]) -> bool {
+    if contours.is_empty() || !contours.iter().all(|c| c.is_finite() && !c.is_empty()) {
+        return false;
+    }
+    matches!(try_find_self_intersections(contours), Ok(hits) if hits.is_empty())
+}
+
+fn boolean_union_core(
+    contours: &[CubicContour],
+    fill_rule: FillRule,
+) -> PathOpsResult<Vec<CubicContour>> {
     let mono_segs = build_monotone_segs(contours);
     if mono_segs.is_empty() {
         return Err(PathOpsError::EmptyOutline);
@@ -1229,10 +1375,11 @@ pub fn boolean_union(
     let mut comp_list: Vec<usize> = comp_outer.keys().copied().collect();
     comp_list.sort_unstable();
 
-    for &comp in &comp_list {
+    let mut used_analytical_winding = false;
+    let mut bfs_conflict: Option<String> = None;
+    'comp_loop: for &comp in &comp_list {
         let (outer_fid, _) = comp_outer[&comp];
-        let sample_he = faces[outer_fid][0];
-        let sample_pt = half_edges[sample_he].curve.eval(0.5);
+        let sample_pt = outer_probe_point(&faces[outer_fid], &half_edges, &comp_edges, comp, &active_edges);
         let mut ext_w = 0i32;
         for (&other_comp, edge_ids) in &comp_edges {
             if other_comp == comp {
@@ -1256,17 +1403,32 @@ pub fn boolean_union(
                 let expected = wf - h.delta;
                 if let Some(existing) = face_winding[nbr] {
                     if existing != expected {
-                        return Err(PathOpsError::Degeneracy {
-                            reason: format!(
-                                "inconsistent planar winding on face {nbr}: {existing} vs {expected}"
-                            ),
-                            diagnostics: diagnostics(contours, fill_rule, "winding_bfs"),
-                        });
+                        bfs_conflict = Some(format!(
+                            "inconsistent planar winding on face {nbr}: {existing} vs {expected}"
+                        ));
+                        break 'comp_loop;
                     }
                 } else {
                     face_winding[nbr] = Some(expected);
                     queue.push_back(nbr);
                 }
+            }
+        }
+    }
+
+    if let Some(reason) = bfs_conflict {
+        // Fallback: evaluate exact topological winding of each face directly against the
+        // original closed monotone input contours at interior left-normal sample points.
+        match compute_faces_winding_analytical(&faces, &half_edges, &mono_segs) {
+            Some(recovered) => {
+                face_winding = recovered.into_iter().map(Some).collect();
+                used_analytical_winding = true;
+            }
+            None => {
+                return Err(PathOpsError::Degeneracy {
+                    reason,
+                    diagnostics: diagnostics(contours, fill_rule, "winding_bfs"),
+                });
             }
         }
     }
@@ -1355,7 +1517,131 @@ pub fn boolean_union(
     if result.is_empty() {
         return Err(PathOpsError::EmptyOutline);
     }
+    if used_analytical_winding && !is_clean_union_result(&result) {
+        return Err(PathOpsError::Degeneracy {
+            reason: "analytical winding recovery yielded self-intersecting outline".into(),
+            diagnostics: diagnostics(contours, fill_rule, "winding_bfs"),
+        });
+    }
     Ok(result)
+}
+
+fn outer_probe_point(
+    cycle: &[usize],
+    half_edges: &[HalfEdge],
+    comp_edges: &HashMap<usize, Vec<usize>>,
+    own_comp: usize,
+    active_edges: &[CanonicalEdge],
+) -> KPoint {
+    // Pick the leftmost midpoint on `outer_fid`, nudged slightly along its left (outward) normal
+    // so the external raycast avoids lying right on a crossing or tangent edge of another component.
+    let mut best = half_edges[cycle[0]].curve;
+    for &hid in cycle {
+        let c = half_edges[hid].curve;
+        if c.eval(0.5).x < best.eval(0.5).x {
+            best = c;
+        }
+    }
+    let mid = best.eval(0.5);
+    let tan = best.deriv().eval(0.5);
+    let len = tan.x.hypot(tan.y);
+    if len <= 1e-9 {
+        return mid;
+    }
+    let n = kurbo::Vec2::new(-tan.y / len, tan.x / len);
+    let mut min_dist = f64::INFINITY;
+    for (&other_comp, eids) in comp_edges {
+        if other_comp == own_comp {
+            continue;
+        }
+        for &ei in eids {
+            let d = active_edges[ei].curve.nearest(mid, 1e-6).distance_sq.sqrt();
+            if d > 1e-8 {
+                min_dist = min_dist.min(d);
+            }
+        }
+    }
+    let step = if min_dist.is_finite() {
+        (min_dist * 0.25).clamp(1e-5, 0.5)
+    } else {
+        0.5
+    };
+    mid + n * step
+}
+
+fn compute_faces_winding_analytical(
+    faces: &[Vec<usize>],
+    half_edges: &[HalfEdge],
+    mono_segs: &[MonoSeg],
+) -> Option<Vec<i32>> {
+    let mut out = Vec::with_capacity(faces.len());
+    for cycle in faces {
+        // Pick up to 4 longest boundary half-edges to maximize clearance from degenerate corners.
+        let mut ranked: Vec<(f64, usize)> = cycle
+            .iter()
+            .copied()
+            .map(|hid| {
+                let c = half_edges[hid].curve;
+                let approx_len = c.p0.distance(c.p3)
+                    + c.p0.distance(c.p1)
+                    + c.p1.distance(c.p2)
+                    + c.p2.distance(c.p3);
+                (approx_len, hid)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut chosen: Option<i32> = None;
+        for &(len_score, hid) in ranked.iter().take(4) {
+            if len_score <= 1e-6 {
+                continue;
+            }
+            let c = half_edges[hid].curve;
+            let mid = c.eval(0.5);
+            let tan = c.deriv().eval(0.5);
+            let tan_len = tan.x.hypot(tan.y);
+            if tan_len <= 1e-9 {
+                continue;
+            }
+            // In Y-up space, face lies strictly to the LEFT of the directed half-edge.
+            let n = kurbo::Vec2::new(-tan.y / tan_len, tan.x / tan_len);
+
+            // Compute distance to the nearest non-coincident segment along the normal vicinity
+            // so the probe point sits strictly inside the face even inside thin slits.
+            let mut min_other_dist = f64::INFINITY;
+            for seg in mono_segs {
+                if seg.curve.nearest(mid, 1e-6).distance_sq <= 1e-8 {
+                    continue;
+                }
+                let d_sq = seg.curve.nearest(mid, 1e-5).distance_sq;
+                if d_sq > 1e-8 {
+                    min_other_dist = min_other_dist.min(d_sq.sqrt());
+                }
+            }
+            let step = if min_other_dist.is_finite() {
+                (min_other_dist * 0.25).clamp(1e-5, 1.0)
+            } else {
+                0.5
+            };
+            let probe = mid + n * step;
+            let min_probe_d = mono_segs
+                .iter()
+                .map(|seg| seg.curve.nearest(probe, 1e-6).distance_sq)
+                .fold(f64::INFINITY, f64::min)
+                .sqrt();
+            if min_probe_d <= 1e-6 {
+                continue;
+            }
+            let w: i32 = mono_segs
+                .iter()
+                .map(|seg| monotone_cubic_winding(seg.curve, probe))
+                .sum();
+            chosen = Some(w);
+            break;
+        }
+        out.push(chosen?);
+    }
+    Some(out)
 }
 
 fn split_pinched_loop(loop_hes: Vec<usize>, half_edges: &[HalfEdge]) -> Vec<Vec<usize>> {

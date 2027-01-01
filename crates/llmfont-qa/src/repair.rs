@@ -316,7 +316,7 @@ pub(crate) fn run_tier3_repair(
     let max_rounds = input.max_rounds.clamp(1, MAX_REPAIR_ROUNDS);
     let reliable_decomp = input
         .skeleton
-        .map(|s| s.has_reliable_decomposition && !s.root_component_ids.is_empty())
+        .map(StructuralSkeleton::can_reassemble_components)
         .unwrap_or(false);
     let suggested = astra_report.as_ref().and_then(|r| {
         r.items

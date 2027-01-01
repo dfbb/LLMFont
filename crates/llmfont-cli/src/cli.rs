@@ -298,7 +298,7 @@ pub struct BuildArgs {
     #[arg(long, default_value = "Regular")]
     pub style_en: String,
     /// Optional Chinese style name.
-    #[arg(long)]
+    #[arg(long, default_value = "常规体")]
     pub style_zh: Option<String>,
     /// Font version string.
     #[arg(long, default_value = "1.000")]

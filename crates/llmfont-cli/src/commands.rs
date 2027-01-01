@@ -5,25 +5,25 @@ use std::time::Duration;
 use llmfont_core::{CanonicalGlyph, GlyphProvenance, KangxiSvgIndex, TargetCharset};
 use llmfont_gen::{
     load_kangxi_excluded_codepoints, load_noto_sc_faces, CompressionConfig, ContentRefProviders,
-    FlowVecFontSynthesizer, MissingGlyphSynthesizer, SamplingConfig, SynthesizerConditioning,
-    NUM_REFERENCES,
+    FlowVecFontSynthesizer, MissingGlyphSynthesizer, SamplingConfig, StyleReferenceCandidate,
+    SynthesizerConditioning, NUM_REFERENCES,
 };
 use llmfont_kage::{extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex, KageStyle};
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use llmfont_qa::{
-    render_contact_sheet, review_validation_sheet, AstraReviewOutcome, AstraSuggestedAction,
-    ContactSheetEntry, ContactSheetOptions,
+    render_contact_sheet, review_validation_sheet, AstraGlyphDiagnosis, AstraReviewOutcome,
+    AstraSuggestedAction, ContactSheetEntry, ContactSheetOptions, QaError,
 };
 use llmfont_ttf::{deliver_ttf_to_file, DeliveryOptions, FontMetadata, StylePairing};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
     prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle, verify_and_load_noto_bundle,
-    verify_offline_preflight, GlyphWikiPrepareReport, ModelPaths, ModelPrepareReport,
-    NotoPrepareReport, ReqwestFetcher, FLOWVECFONT_ASSET_ID, GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID,
+    GlyphWikiPrepareReport, ModelPaths, ModelPrepareReport, NotoPrepareReport, ReqwestFetcher,
+    FLOWVECFONT_ASSET_ID, GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID,
 };
 use crate::astra::{
-    validate_astra_model, BudgetedAstraGate, CodexAstraConfig, CodexTransport,
+    validate_astra_model, AstraFallbackKind, BudgetedAstraGate, CodexAstraConfig, CodexTransport,
     SubprocessCodexAdapter,
 };
 use crate::cache::atomic_write_bytes;
@@ -203,13 +203,15 @@ pub fn run_prepare(args: &PrepareArgs) -> CliResult<PrepareSummary> {
         None
     };
 
-    let explicit_models = args.flowvecfont_ckpt.is_some() || args.starvector_dir.is_some();
+    // Bug #11: resolve FlowVecFont and StarVector defaults independently.
     let flowvecfont_ckpt = args.flowvecfont_ckpt.clone().or_else(|| {
-        (!explicit_models && Path::new(DEFAULT_FLOWVECFONT_CKPT).is_file())
+        Path::new(DEFAULT_FLOWVECFONT_CKPT)
+            .is_file()
             .then(|| PathBuf::from(DEFAULT_FLOWVECFONT_CKPT))
     });
     let starvector_dir = args.starvector_dir.clone().or_else(|| {
-        (!explicit_models && Path::new(DEFAULT_STARVECTOR_DIR).is_dir())
+        Path::new(DEFAULT_STARVECTOR_DIR)
+            .is_dir()
             .then(|| PathBuf::from(DEFAULT_STARVECTOR_DIR))
     });
 
@@ -225,10 +227,7 @@ pub fn run_prepare(args: &PrepareArgs) -> CliResult<PrepareSummary> {
     };
     let models = prepare_model_assets(&mut session, &model_paths)?;
 
-    if args.offline {
-        verify_offline_preflight(&session, pairing, &charset)?;
-    }
-
+    // Perf #1: prepare_* already verified every staged asset; skip redundant second preflight.
     Ok(PrepareSummary {
         noto,
         glyphwiki,
@@ -377,6 +376,8 @@ pub struct ValidationRunReport {
     pub model_id: String,
     pub verdict: Option<String>,
     pub offline_bypass: Option<String>,
+    #[serde(default)]
+    pub items: Vec<AstraGlyphDiagnosis>,
     pub common_rule_counts: BTreeMap<String, usize>,
     pub common_rule_hints: Vec<String>,
 }
@@ -460,6 +461,26 @@ pub fn run_validate(args: &ValidateArgs) -> CliResult<ValidationRunReport> {
     let cleanup_cfg = CleanupConfig::default();
     let compression = CompressionConfig::default();
     let mut synthesizer = load_validate_synthesizer(&session, args, cleanup_cfg)?;
+    let style_candidates: Vec<StyleReferenceCandidate> = style_pool
+        .iter()
+        .filter_map(|g| {
+            let ch = g.codepoint();
+            extract_skeleton(&index, ch, glyph_standard, limits)
+                .ok()
+                .map(|skeleton| StyleReferenceCandidate {
+                    codepoint: ch,
+                    glyph: g.clone(),
+                    skeleton,
+                })
+        })
+        .collect();
+    let usable_candidates = synthesizer.precache_style_candidates(&style_candidates, &compression);
+    if usable_candidates.len() < NUM_REFERENCES {
+        return Err(CliError::Gen(llmfont_gen::GenError::InsufficientStyleReferences {
+            available: usable_candidates.len(),
+            required: NUM_REFERENCES,
+        }));
+    }
 
     let mut entries = Vec::with_capacity(target_chars.len());
     for ch in target_chars {
@@ -470,6 +491,7 @@ pub fn run_validate(args: &ValidateArgs) -> CliResult<ValidationRunReport> {
             glyphwiki_index: &index,
             glyph_standard,
             style_pool: &style_pool,
+            style_candidates: &usable_candidates,
             providers: &providers,
             seed: 42,
             sampling: SamplingConfig::default(),
@@ -591,19 +613,31 @@ pub fn run_validate_with_candidates(
         atomic_write_bytes(sheet_out, &sheet.png_bytes)?;
     }
 
-    let mut gate = BudgetedAstraGate::new(session, transport, &model_id, offline)?;
-    let outcome = review_validation_sheet(
-        &mut gate,
-        &target_cps,
-        &[],
-        &[],
-        sheet.png_bytes,
-        Some("bounded pre-clearance Algorithmic Validation".into()),
-    )?;
+    let (outcome, fallback_kind) = {
+        let mut gate = BudgetedAstraGate::new(session, transport, &model_id, offline)?;
+        let out = review_validation_sheet(
+            &mut gate,
+            &target_cps,
+            &[],
+            &[],
+            sheet.png_bytes,
+            Some("bounded pre-clearance Algorithmic Validation".into()),
+        )?;
+        (out, gate.take_last_fallback())
+    };
+
+    if !offline {
+        if let Some(AstraFallbackKind::TransportFallback { status, reason }) = fallback_kind {
+            return Err(CliError::Qa(QaError::AstraInvocation(format!(
+                "online validate failed ({status:?}): {reason}"
+            ))));
+        }
+    }
 
     let mut common_rule_counts = BTreeMap::new();
     let mut verdict = None;
     let mut offline_bypass = None;
+    let mut items = Vec::new();
     match outcome {
         AstraReviewOutcome::Report(rep) => {
             verdict = Some(
@@ -620,6 +654,7 @@ pub fn run_validate_with_candidates(
                         .or_insert(0) += 1;
                 }
             }
+            items = rep.items;
         }
         AstraReviewOutcome::OfflineBypass { reason } => {
             offline_bypass = Some(reason);
@@ -643,6 +678,7 @@ pub fn run_validate_with_candidates(
         model_id,
         verdict,
         offline_bypass,
+        items,
         common_rule_counts,
         common_rule_hints,
     };

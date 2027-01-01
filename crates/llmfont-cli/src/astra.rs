@@ -121,6 +121,10 @@ pub fn build_codex_prompt(request: &AstraReviewRequest) -> String {
     let note = request.context_note.as_deref().unwrap_or("none");
     format!(
         "Review the attached Contact Sheet PNG for LLMFont ({purpose}).\n\
+         Columns per row: CAND = generated candidate glyph under review; \
+         C1..C4 = Content References (standard structural ground truth); \
+         S1..S4 = Style References (real calligraphy style samples).\n\
+         Report defects ONLY on the CAND column — do NOT report defects in C1..C4 or S1..S4.\n\
          Target codepoints: {}.\n\
          Context: {note}\n\
          Return ONLY JSON matching the provided output schema.",
@@ -341,6 +345,18 @@ fn verdict_str(v: AstraVerdict) -> &'static str {
     }
 }
 
+/// Distinguishes intentional offline/budget bypasses from live transport/schema failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstraFallbackKind {
+    OfflineBypass {
+        reason: String,
+    },
+    TransportFallback {
+        status: AstraAuditStatus,
+        reason: String,
+    },
+}
+
 /// Deep Astra Quality Gate owning provenance exclusion checks, `(purpose, codepoints,
 /// contact_sheet_sha256)` memoization, `--offline` bypass, non-refundable SQLite budget
 /// reservation, and response codepoint validation over a narrow [`CodexTransport`].
@@ -349,6 +365,7 @@ pub struct BudgetedAstraGate<'a> {
     transport: &'a mut dyn CodexTransport,
     model_id: String,
     offline: bool,
+    last_fallback: Option<AstraFallbackKind>,
 }
 
 impl<'a> BudgetedAstraGate<'a> {
@@ -364,6 +381,7 @@ impl<'a> BudgetedAstraGate<'a> {
             transport,
             model_id,
             offline,
+            last_fallback: None,
         })
     }
 
@@ -374,10 +392,15 @@ impl<'a> BudgetedAstraGate<'a> {
     pub fn offline(&self) -> bool {
         self.offline
     }
+
+    pub fn take_last_fallback(&mut self) -> Option<AstraFallbackKind> {
+        self.last_fallback.take()
+    }
 }
 
 impl AstraReviewer for BudgetedAstraGate<'_> {
     fn review(&mut self, request: &AstraReviewRequest) -> QaResult<AstraReviewOutcome> {
+        self.last_fallback = None;
         let confirmed_samples = self
             .session
             .confirmed_sample_codepoints()
@@ -424,9 +447,11 @@ impl AstraReviewer for BudgetedAstraGate<'_> {
         }
 
         if self.offline {
-            return Ok(AstraReviewOutcome::OfflineBypass {
-                reason: "--offline forbids invoking Astra transport".into(),
+            let reason = "--offline forbids invoking Astra transport".to_string();
+            self.last_fallback = Some(AstraFallbackKind::OfflineBypass {
+                reason: reason.clone(),
             });
+            return Ok(AstraReviewOutcome::OfflineBypass { reason });
         }
 
         // Durable non-refundable reservation MUST commit BEFORE invoking transport.
@@ -439,9 +464,11 @@ impl AstraReviewer for BudgetedAstraGate<'_> {
         ) {
             Ok(id) => id,
             Err(CliError::AstraBudgetExhausted { max, reserved }) => {
-                return Ok(AstraReviewOutcome::OfflineBypass {
-                    reason: format!("Astra budget exhausted ({reserved}/{max})"),
+                let reason = format!("Astra budget exhausted ({reserved}/{max})");
+                self.last_fallback = Some(AstraFallbackKind::OfflineBypass {
+                    reason: reason.clone(),
                 });
+                return Ok(AstraReviewOutcome::OfflineBypass { reason });
             }
             Err(err) => return Err(QaError::AstraInvocation(err.to_string())),
         };
@@ -458,6 +485,10 @@ impl AstraReviewer for BudgetedAstraGate<'_> {
             Ok(CodexTransportOutput::ResponseJson(json)) => json,
             Ok(CodexTransportOutput::Failed { status, message }) => {
                 let _ = self.session.fail_astra_audit(audit_id, status, &message);
+                self.last_fallback = Some(AstraFallbackKind::TransportFallback {
+                    status,
+                    reason: message.clone(),
+                });
                 return Ok(AstraReviewOutcome::OfflineBypass { reason: message });
             }
             Err(err) => {
@@ -465,6 +496,10 @@ impl AstraReviewer for BudgetedAstraGate<'_> {
                 let _ = self
                     .session
                     .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
+                self.last_fallback = Some(AstraFallbackKind::TransportFallback {
+                    status: AstraAuditStatus::Failed,
+                    reason: msg.clone(),
+                });
                 return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
             }
         };
@@ -489,6 +524,10 @@ impl AstraReviewer for BudgetedAstraGate<'_> {
                     AstraAuditStatus::InvalidResponse,
                     &msg,
                 );
+                self.last_fallback = Some(AstraFallbackKind::TransportFallback {
+                    status: AstraAuditStatus::InvalidResponse,
+                    reason: msg.clone(),
+                });
                 Ok(AstraReviewOutcome::OfflineBypass { reason: msg })
             }
         }

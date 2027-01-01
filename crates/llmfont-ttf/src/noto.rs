@@ -3,18 +3,27 @@ use std::fs;
 use std::path::Path;
 
 use llmfont_core::{
-    rasterize_outline, CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point,
-    RasterOptions, RawOutline, ReadOnlyFont, TargetCharset, CANONICAL_UPEM,
+    rasterize_outline, BBox, CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point,
+    RasterOptions, RawOutline, ReadOnlyFont, TargetCharset, CANONICAL_ASCENDER,
+    CANONICAL_DESCENDER, CANONICAL_UPEM,
 };
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{TtfError, TtfResult};
 
-const STYLE_SCALE_MIN: f64 = 0.88;
-const STYLE_SCALE_MAX: f64 = 1.12;
+const PROPORTIONAL_SCALE_MIN: f64 = 0.88;
+const PROPORTIONAL_SCALE_MAX: f64 = 1.02;
+const FULLWIDTH_SCALE_MIN: f64 = 0.85;
+const FULLWIDTH_SCALE_MAX: f64 = 1.00;
 const REF_RASTER_SIZE: u32 = 64;
-const MAX_DENSITY_SAMPLES: usize = 24;
+const MAX_HEIGHT_SAMPLES: usize = 24;
+const DEFAULT_MEDIAN_HAN_HEIGHT: f64 = 750.0;
+const DEFAULT_FULLWIDTH_REF_HEIGHT: f64 = 800.0;
+
+fn default_median_han_height() -> f64 {
+    DEFAULT_MEDIAN_HAN_HEIGHT
+}
 
 /// Deterministic family pairing between Han calligraphy style and Noto fallbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,7 +34,7 @@ pub enum StylePairing {
 
 impl StylePairing {
     /// Ordered slot lookup for matching Fallback Symbols under this pairing.
-    pub const fn fallback_order(self) -> [NotoFontSlot; 5] {
+    pub const fn fallback_order(self) -> [NotoFontSlot; 6] {
         match self {
             Self::Serif => [
                 NotoFontSlot::SerifSc,
@@ -33,6 +42,7 @@ impl StylePairing {
                 NotoFontSlot::SansSc,
                 NotoFontSlot::Sans,
                 NotoFontSlot::Symbols,
+                NotoFontSlot::Math,
             ],
             Self::Sans => [
                 NotoFontSlot::SansSc,
@@ -40,12 +50,13 @@ impl StylePairing {
                 NotoFontSlot::SerifSc,
                 NotoFontSlot::Serif,
                 NotoFontSlot::Symbols,
+                NotoFontSlot::Math,
             ],
         }
     }
 }
 
-/// Logical slot for the five OFL-licensed Noto fallback assets.
+/// Logical slot for the five required OFL-licensed Noto fallback assets plus optional `Math`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NotoFontSlot {
     SerifSc,
@@ -53,16 +64,30 @@ pub enum NotoFontSlot {
     Serif,
     Sans,
     Symbols,
+    Math,
 }
 
 impl NotoFontSlot {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::SerifSc,
+        Self::SansSc,
+        Self::Serif,
+        Self::Sans,
+        Self::Symbols,
+        Self::Math,
+    ];
+
+    pub const REQUIRED: [Self; 5] = [
         Self::SerifSc,
         Self::SansSc,
         Self::Serif,
         Self::Sans,
         Self::Symbols,
     ];
+
+    pub const fn is_optional(self) -> bool {
+        matches!(self, Self::Math)
+    }
 
     pub const fn asset_name(self) -> &'static str {
         match self {
@@ -71,6 +96,7 @@ impl NotoFontSlot {
             Self::Serif => "Noto Serif",
             Self::Sans => "Noto Sans",
             Self::Symbols => "Noto Sans Symbols",
+            Self::Math => "Noto Sans Math",
         }
     }
 
@@ -81,16 +107,19 @@ impl NotoFontSlot {
             Self::Serif => "serif",
             Self::Sans => "sans",
             Self::Symbols => "symbols",
+            Self::Math => "math",
         }
     }
 }
 
-/// Target font style metrics used to match Noto Fallback Symbol weight and baseline.
+/// Target font style metrics used to match Noto Fallback Symbol optical size and baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TargetStyleMetrics {
     pub stroke_density: f64,
     pub baseline_y: f64,
     pub target_upem: f64,
+    #[serde(default = "default_median_han_height")]
+    pub median_han_height: f64,
 }
 
 impl TargetStyleMetrics {
@@ -99,34 +128,43 @@ impl TargetStyleMetrics {
             stroke_density: 0.25,
             baseline_y: 0.0,
             target_upem: CANONICAL_UPEM,
+            median_han_height: DEFAULT_MEDIAN_HAN_HEIGHT,
         }
     }
 
-    /// Estimate target calligraphy stroke density deterministically from representative Han glyphs.
+    /// Estimate target calligraphy stroke density and median visual em-height
+    /// deterministically from representative Han glyphs.
     pub fn from_han_glyphs(glyphs: &[CanonicalGlyph]) -> TtfResult<Self> {
         let opts = RasterOptions::new(REF_RASTER_SIZE, REF_RASTER_SIZE);
         let total_px = f64::from(REF_RASTER_SIZE * REF_RASTER_SIZE);
         let mut densities = Vec::new();
+        let mut heights = Vec::new();
         for g in glyphs.iter().filter(|g| !g.contours().is_empty()) {
             let bm = rasterize_outline(&g.to_raw_outline(), &opts)?;
             densities.push(bm.ink_count(128) as f64 / total_px);
+            if let Some(bb) = g.bbox() {
+                let h = bb.height();
+                if h.is_finite() && h > 0.0 {
+                    heights.push(h);
+                }
+            }
         }
         if densities.is_empty() {
             return Err(TtfError::InvalidFallbackStyle(
                 "cannot derive target style metrics from zero non-empty Han glyphs".into(),
             ));
         }
-        densities.sort_by(|a, b| a.total_cmp(b));
-        let mid = densities.len() / 2;
-        let stroke_density = if densities.len().is_multiple_of(2) {
-            (densities[mid - 1] + densities[mid]) * 0.5
+        let stroke_density = median(&mut densities).clamp(0.02, 0.90);
+        let median_han_height = if heights.is_empty() {
+            DEFAULT_MEDIAN_HAN_HEIGHT
         } else {
-            densities[mid]
+            median(&mut heights).clamp(1.0, CANONICAL_UPEM)
         };
         Ok(Self {
-            stroke_density: stroke_density.clamp(0.02, 0.90),
+            stroke_density,
             baseline_y: 0.0,
             target_upem: CANONICAL_UPEM,
+            median_han_height,
         })
     }
 
@@ -136,12 +174,30 @@ impl TargetStyleMetrics {
             || !self.baseline_y.is_finite()
             || !self.target_upem.is_finite()
             || self.target_upem <= 0.0
+            || !self.median_han_height.is_finite()
+            || self.median_han_height < 0.0
         {
             return Err(TtfError::InvalidFallbackStyle(format!(
                 "invalid TargetStyleMetrics: {self:?}"
             )));
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SlotRefHeights {
+    proportional_height: f64,
+    fullwidth_height: f64,
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) * 0.5
+    } else {
+        values[mid]
     }
 }
 
@@ -156,13 +212,34 @@ pub struct FallbackGlyphSource {
     pub baseline_shift: f64,
 }
 
-#[derive(Debug, Deserialize)]
-struct NotoManifest {
-    serif_sc: Option<String>,
-    sans_sc: Option<String>,
-    serif: Option<String>,
-    sans: Option<String>,
-    symbols: Option<String>,
+/// Shared `noto-manifest.json` slot mapping (five required slots plus optional `math`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotoPinManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serif_sc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sans_sc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serif: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sans: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math: Option<String>,
+}
+
+impl NotoPinManifest {
+    pub fn filename_for(&self, slot: NotoFontSlot) -> Option<&str> {
+        match slot {
+            NotoFontSlot::SerifSc => self.serif_sc.as_deref(),
+            NotoFontSlot::SansSc => self.sans_sc.as_deref(),
+            NotoFontSlot::Serif => self.serif.as_deref(),
+            NotoFontSlot::Sans => self.sans.as_deref(),
+            NotoFontSlot::Symbols => self.symbols.as_deref(),
+            NotoFontSlot::Math => self.math.as_deref(),
+        }
+    }
 }
 
 /// Local OFL Noto bundle used to validate coverage and materialize Fallback Symbols.
@@ -199,14 +276,17 @@ impl NotoBundle {
 
         let mut fonts = BTreeMap::new();
         for slot in NotoFontSlot::ALL {
-            let path = slot_paths.get(&slot).ok_or_else(|| {
-                TtfError::MissingFallbackAsset(format!(
+            let Some(path) = slot_paths.get(&slot) else {
+                if slot.is_optional() {
+                    continue;
+                }
+                return Err(TtfError::MissingFallbackAsset(format!(
                     "{} ({}) not found in {}",
                     slot.asset_name(),
                     slot.manifest_key(),
                     dir.display()
-                ))
-            })?;
+                )));
+            };
             let font = ReadOnlyFont::from_path(path).map_err(|e| {
                 TtfError::MissingFallbackAsset(format!(
                     "failed to load {} from {}: {e}",
@@ -281,8 +361,8 @@ impl NotoBundle {
             .find(|s| self.fonts.get(s).is_some_and(|f| f.has_char(ch)))
             .ok_or_else(|| TtfError::MissingFallbackCoverage { missing: vec![ch] })?;
         let font = &self.fonts[&slot];
-        let ref_density = self.estimate_slot_density(slot, font, charset)?;
-        self.materialize_with_slot(ch, slot, font, ref_density, charset, style, cleanup_config)
+        let ref_heights = self.estimate_slot_ref_heights(font, charset, style.target_upem)?;
+        self.materialize_with_slot(ch, slot, font, ref_heights, charset, style, cleanup_config)
     }
 
     /// Pre-flight verify coverage and materialize all 963/964 Fallback Symbols in `charset`.
@@ -306,11 +386,15 @@ impl NotoBundle {
         style.validate()?;
         let assignments = self.verify_fallback_coverage_with_pairing(pairing, charset)?;
 
-        let mut slot_densities = BTreeMap::new();
+        let mut slot_heights = BTreeMap::new();
         for &(_, slot) in &assignments {
-            if let std::collections::btree_map::Entry::Vacant(e) = slot_densities.entry(slot) {
-                let d = self.estimate_slot_density(slot, &self.fonts[&slot], charset)?;
-                e.insert(d);
+            if let std::collections::btree_map::Entry::Vacant(e) = slot_heights.entry(slot) {
+                let h = self.estimate_slot_ref_heights(
+                    &self.fonts[&slot],
+                    charset,
+                    style.target_upem,
+                )?;
+                e.insert(h);
             }
         }
 
@@ -321,12 +405,12 @@ impl NotoBundle {
                 return Err(TtfError::HanNotoForbidden { codepoint: ch });
             }
             let font = &self.fonts[&slot];
-            let ref_density = slot_densities[&slot];
+            let ref_heights = slot_heights[&slot];
             let (glyph, source) = self.materialize_with_slot(
                 ch,
                 slot,
                 font,
-                ref_density,
+                ref_heights,
                 charset,
                 style,
                 cleanup_config,
@@ -337,37 +421,75 @@ impl NotoBundle {
         Ok((glyphs, sources))
     }
 
-    fn estimate_slot_density(
+    fn estimate_slot_ref_heights(
         &self,
-        _slot: NotoFontSlot,
         font: &ReadOnlyFont,
         charset: &TargetCharset,
-    ) -> TtfResult<f64> {
-        let opts = RasterOptions::new(REF_RASTER_SIZE, REF_RASTER_SIZE);
-        let total_px = f64::from(REF_RASTER_SIZE * REF_RASTER_SIZE);
-        let mut samples = Vec::new();
-        for &ch in charset.fallback_chars() {
-            if charset.is_space(ch) || is_box_drawing(ch) || !font.has_char(ch) {
+        target_upem: f64,
+    ) -> TtfResult<SlotRefHeights> {
+        let upem_ratio = target_upem / CANONICAL_UPEM;
+        let mut alnum_heights = Vec::new();
+        for ch in ('A'..='Z').chain('0'..='9') {
+            if !font.has_char(ch) {
                 continue;
             }
             if let Some(outline) = font.read_outline(ch)? {
-                if !outline.contours.is_empty() {
-                    let bm = rasterize_outline(&outline, &opts)?;
-                    let ratio = bm.ink_count(128) as f64 / total_px;
-                    if ratio > 0.005 {
-                        samples.push(ratio);
-                        if samples.len() >= MAX_DENSITY_SAMPLES {
-                            break;
-                        }
+                if let Some(bb) = outline_bbox(&outline) {
+                    let h = bb.height() * upem_ratio;
+                    if h.is_finite() && h > 0.0 {
+                        alnum_heights.push(h);
                     }
                 }
             }
         }
-        if samples.is_empty() {
-            return Ok(0.0);
+
+        let mut prop_fallback_heights = Vec::new();
+        let mut fw_heights = Vec::new();
+        for &ch in charset.fallback_chars() {
+            if prop_fallback_heights.len() >= MAX_HEIGHT_SAMPLES
+                && fw_heights.len() >= MAX_HEIGHT_SAMPLES
+            {
+                break;
+            }
+            if charset.is_space(ch) || is_box_drawing(ch) || ch.is_ascii_punctuation() || !font.has_char(ch) {
+                continue;
+            }
+            if let Some(outline) = font.read_outline(ch)? {
+                let Some(bb) = outline_bbox(&outline) else {
+                    continue;
+                };
+                let adv = outline.advance_width.unwrap_or(CANONICAL_UPEM) * upem_ratio;
+                let h = bb.height() * upem_ratio;
+                if !h.is_finite() || h <= 0.0 {
+                    continue;
+                }
+                if (adv - target_upem).abs() <= 1.0 {
+                    if fw_heights.len() < MAX_HEIGHT_SAMPLES && h >= 0.45 * target_upem {
+                        fw_heights.push(h);
+                    }
+                } else if prop_fallback_heights.len() < MAX_HEIGHT_SAMPLES && h >= 0.25 * target_upem {
+                    prop_fallback_heights.push(h);
+                }
+            }
         }
-        samples.sort_by(|a, b| a.total_cmp(b));
-        Ok(samples[samples.len() / 2])
+
+        let proportional_height = if alnum_heights.len() >= 3 {
+            median(&mut alnum_heights)
+        } else if !prop_fallback_heights.is_empty() {
+            median(&mut prop_fallback_heights)
+        } else {
+            0.0
+        };
+        let fullwidth_height = if !fw_heights.is_empty() {
+            median(&mut fw_heights)
+        } else {
+            0.0
+        };
+
+        Ok(SlotRefHeights {
+            proportional_height,
+            fullwidth_height,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -376,7 +498,7 @@ impl NotoBundle {
         ch: char,
         slot: NotoFontSlot,
         font: &ReadOnlyFont,
-        ref_density: f64,
+        ref_heights: SlotRefHeights,
         charset: &TargetCharset,
         style: &TargetStyleMetrics,
         cleanup_config: &CleanupConfig,
@@ -412,19 +534,37 @@ impl NotoBundle {
             return Ok((glyph, source));
         }
 
-        let (scale, baseline_shift) = if is_box_drawing(ch) || ref_density <= 0.0 || style.stroke_density <= 0.0 {
-            (1.0, 0.0)
-        } else {
-            let s = (style.stroke_density / ref_density)
-                .sqrt()
-                .clamp(STYLE_SCALE_MIN, STYLE_SCALE_MAX);
-            (s, style.baseline_y)
-        };
+        let is_fullwidth = (base_advance - style.target_upem).abs() <= 1.0;
+        let (scale, baseline_shift, final_advance, center) =
+            if is_box_drawing(ch) || style.median_han_height <= 0.0 {
+                (1.0, 0.0, base_advance, None)
+            } else if is_fullwidth {
+                let ref_h = if ref_heights.fullwidth_height > 0.0 {
+                    ref_heights.fullwidth_height
+                } else {
+                    DEFAULT_FULLWIDTH_REF_HEIGHT * upem_ratio
+                };
+                let s = (style.median_han_height / ref_h)
+                    .clamp(FULLWIDTH_SCALE_MIN, FULLWIDTH_SCALE_MAX);
+                let cx = 0.5 * base_advance;
+                let cy = 0.5 * (CANONICAL_ASCENDER + CANONICAL_DESCENDER) * upem_ratio;
+                // Keep fullwidth CJK punctuation/symbols locked strictly to the em advance grid.
+                (s, style.baseline_y, base_advance, Some((cx, cy)))
+            } else {
+                let s = if ref_heights.proportional_height > 0.0 {
+                    (style.median_han_height / ref_heights.proportional_height)
+                        .clamp(PROPORTIONAL_SCALE_MIN, PROPORTIONAL_SCALE_MAX)
+                } else {
+                    1.0
+                };
+                (s, style.baseline_y, base_advance * s, None)
+            };
 
-        let total_scale = upem_ratio * scale;
-        let final_advance = base_advance * scale;
-        if (total_scale - 1.0).abs() > 1e-9 || baseline_shift.abs() > 1e-9 {
-            outline = transform_outline(&outline, total_scale, baseline_shift);
+        if (upem_ratio - 1.0).abs() > 1e-9
+            || (scale - 1.0).abs() > 1e-9
+            || baseline_shift.abs() > 1e-9
+        {
+            outline = transform_outline(&outline, upem_ratio, scale, center, baseline_shift);
         }
 
         let glyph = cleanup_outline(
@@ -451,12 +591,30 @@ fn is_box_drawing(ch: char) -> bool {
     matches!(ch as u32, 0x2500..=0x257F)
 }
 
+fn outline_bbox(outline: &RawOutline) -> Option<BBox> {
+    outline
+        .contours
+        .iter()
+        .filter_map(CubicContour::bbox)
+        .reduce(BBox::union)
+}
+
 fn transform_outline(
     outline: &RawOutline,
+    upem_ratio: f64,
     scale: f64,
+    center: Option<(f64, f64)>,
     baseline_shift: f64,
 ) -> RawOutline {
-    let map_pt = |p: Point| Point::new(p.x * scale, p.y * scale + baseline_shift);
+    let map_pt = |p: Point| {
+        let sx = p.x * upem_ratio;
+        let sy = p.y * upem_ratio;
+        if let Some((cx, cy)) = center {
+            Point::new(cx + (sx - cx) * scale, cy + (sy - cy) * scale + baseline_shift)
+        } else {
+            Point::new(sx * scale, sy * scale + baseline_shift)
+        }
+    };
     let contours = outline
         .contours
         .iter()
@@ -473,7 +631,13 @@ fn transform_outline(
         outline.codepoint,
         contours,
         outline.fill_rule,
-        outline.advance_width.map(|w| w * scale),
+        outline.advance_width.map(|w| {
+            if center.is_some() {
+                w * upem_ratio
+            } else {
+                w * upem_ratio * scale
+            }
+        }),
     )
 }
 
@@ -482,17 +646,11 @@ fn load_paths_from_manifest(
     manifest_path: &Path,
 ) -> TtfResult<BTreeMap<NotoFontSlot, std::path::PathBuf>> {
     let text = fs::read_to_string(manifest_path)?;
-    let manifest: NotoManifest = serde_json::from_str(&text)
+    let manifest: NotoPinManifest = serde_json::from_str(&text)
         .map_err(|e| TtfError::MissingFallbackAsset(format!("invalid noto-manifest.json: {e}")))?;
     let mut map = BTreeMap::new();
-    for (slot, entry) in [
-        (NotoFontSlot::SerifSc, manifest.serif_sc),
-        (NotoFontSlot::SansSc, manifest.sans_sc),
-        (NotoFontSlot::Serif, manifest.serif),
-        (NotoFontSlot::Sans, manifest.sans),
-        (NotoFontSlot::Symbols, manifest.symbols),
-    ] {
-        if let Some(rel) = entry {
+    for slot in NotoFontSlot::ALL {
+        if let Some(rel) = manifest.filename_for(slot) {
             map.insert(slot, dir.join(rel));
         }
     }
@@ -532,6 +690,8 @@ fn discover_noto_paths(dir: &Path) -> TtfResult<BTreeMap<NotoFontSlot, std::path
             Some(NotoFontSlot::SansSc)
         } else if norm.starts_with("notosanssymbols") {
             Some(NotoFontSlot::Symbols)
+        } else if norm.starts_with("notosansmath") {
+            Some(NotoFontSlot::Math)
         } else if norm.starts_with("notoserif") {
             Some(NotoFontSlot::Serif)
         } else if norm.starts_with("notosans") {

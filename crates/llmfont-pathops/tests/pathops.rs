@@ -466,11 +466,15 @@ fn preserves_deeply_nested_counters_and_micro_counter() {
     let mut micro = rect_cw(500.0, 400.0, 500.2, 400.2);
     micro.reverse();
     let raw = RawOutline::new(Some('回'), vec![outer, micro], FillRule::NonZero, None);
+    let micro_cfg = CleanupConfig {
+        min_contour_area: llmfont_core::MIN_CONTOUR_AREA,
+        ..CleanupConfig::default()
+    };
     let glyph = cleanup_outline(
         &raw,
         han_provenance(),
         MetricsPolicy::HanCentered1000,
-        &CleanupConfig::default(),
+        &micro_cfg,
     )
     .unwrap();
     assert_eq!(glyph.contour_count(), 2);
@@ -840,4 +844,182 @@ fn cubic_subdivision_budget_exhaustion_returns_degeneracy_error() {
         matches!(union_err, PathOpsError::Degeneracy { .. }),
         "expected Degeneracy from boolean_union on budget exhaustion, got {union_err:?}"
     );
+}
+
+#[test]
+fn default_cleanup_config_filters_sub_4_upm2_slivers_and_sets_grid_tolerances() {
+    let cfg = CleanupConfig::default();
+    assert!(
+        (cfg.min_contour_area - 4.0).abs() < 1e-12,
+        "expected default min_contour_area=4.0, got {}",
+        cfg.min_contour_area
+    );
+    assert!(
+        (cfg.min_segment_len - 0.05).abs() < 1e-12,
+        "expected default min_segment_len=0.05, got {}",
+        cfg.min_segment_len
+    );
+
+    // Primary contour plus a 0.5 x 0.5 (area 0.25 UPM^2) boolean-union sliver like real U+4E09/U+6708.
+    let outer = rect_cw(100.0, 0.0, 900.0, 800.0);
+    let sliver = rect_cw(950.0, 10.0, 950.5, 10.5);
+    let raw = RawOutline::new(Some('三'), vec![outer, sliver], FillRule::NonZero, None);
+    let glyph = cleanup_outline(
+        &raw,
+        han_provenance(),
+        MetricsPolicy::HanCentered1000,
+        &cfg,
+    )
+    .expect("cleanup filters sub-4 UPM^2 sliver");
+    assert_eq!(glyph.contour_count(), 1);
+    assert!(glyph.contours()[0].signed_area().abs() > 600_000.0);
+}
+
+#[test]
+fn boolean_union_survives_near_tangent_and_vertex_near_endpoint_strokes() {
+    use llmfont_pathops::try_find_self_intersections;
+
+    // 1) CW rect A overlapping CW quad B whose vertex lies ~3e-5 from A's corner
+    //    (t = 1 - 6e-8 <= MONOTONE_T_TOL=1e-7 in split_edges_at_vertices).
+    let a = rect_cw(100.0, 200.0, 600.0, 300.0);
+    let b = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(599.99997, 200.0), Point::new(600.0, 400.0)),
+        CubicSegment::from_line(Point::new(600.0, 400.0), Point::new(700.0, 400.0)),
+        CubicSegment::from_line(Point::new(700.0, 400.0), Point::new(700.0, 200.0)),
+        CubicSegment::from_line(Point::new(700.0, 200.0), Point::new(599.99997, 200.0)),
+    ]);
+    let res1 = boolean_union(&[a, b], FillRule::NonZero)
+        .expect("vertex near edge endpoint must not trigger inconsistent planar winding");
+    assert_eq!(
+        res1.len(),
+        1,
+        "expected 1 contour, got {:?}",
+        res1.iter().map(|c| (c.signed_area(), c.bbox())).collect::<Vec<_>>()
+    );
+    assert!(try_find_self_intersections(&res1).unwrap().is_empty());
+    let area1: f64 = res1.iter().map(|c| c.signed_area()).sum();
+    // Union of 500x100 (50_000) and 100x200 (20_000) = 70_000 CW (-70_000).
+    assert!((area1 + 70_000.0).abs() < 10.0, "unexpected area1={area1}");
+
+    // 2) Exact repro of `inconsistent planar winding on face 0: 1 vs -1` (oscillating near-coincident
+    //    cubic edges separated by 4e-6..6e-6, within VERTEX_SNAP_TOL=1e-5 at endpoints).
+    let c = CubicContour::new(vec![
+        CubicSegment::new(
+            Point::new(100.0, 100.0),
+            Point::new(300.0, 100.0),
+            Point::new(500.0, 100.0),
+            Point::new(700.0, 100.0),
+        ),
+        CubicSegment::from_line(Point::new(700.0, 100.0), Point::new(700.0, 300.0)),
+        CubicSegment::from_line(Point::new(700.0, 300.0), Point::new(100.0, 300.0)),
+        CubicSegment::from_line(Point::new(100.0, 300.0), Point::new(100.0, 100.0)),
+    ]);
+    let d = CubicContour::new(vec![
+        CubicSegment::new(
+            Point::new(100.0, 100.0 + 6e-6),
+            Point::new(300.0, 100.0 - 4e-6),
+            Point::new(500.0, 100.0 + 4e-6),
+            Point::new(700.0, 100.0 - 6e-6),
+        ),
+        CubicSegment::from_line(Point::new(700.0, 100.0 - 6e-6), Point::new(700.0, -80.0)),
+        CubicSegment::from_line(Point::new(700.0, -80.0), Point::new(100.0, -80.0)),
+        CubicSegment::from_line(Point::new(100.0, -80.0), Point::new(100.0, 100.0 + 6e-6)),
+    ]);
+    let res2 = boolean_union(&[c, d], FillRule::NonZero)
+        .expect("near-tangent overlapping cubic edges must not trigger winding_bfs error");
+    assert_eq!(res2.len(), 2);
+    assert!(try_find_self_intersections(&res2).unwrap().is_empty());
+
+    // 2b) Same oscillating near-coincident boundary with both contours CW (matching glyph strokes)
+    //     plus an interior CCW counter that must be preserved.
+    let c_cw = rect_cw(100.0, 100.0, 700.0, 300.0);
+    let d_cw = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(100.0, -80.0), Point::new(100.0, 100.0 + 6e-6)),
+        CubicSegment::new(
+            Point::new(100.0, 100.0 + 6e-6),
+            Point::new(300.0, 100.0 - 4e-6),
+            Point::new(500.0, 100.0 + 4e-6),
+            Point::new(700.0, 100.0 - 6e-6),
+        ),
+        CubicSegment::from_line(Point::new(700.0, 100.0 - 6e-6), Point::new(700.0, -80.0)),
+        CubicSegment::from_line(Point::new(700.0, -80.0), Point::new(100.0, -80.0)),
+    ]);
+    let mut hole = rect_cw(250.0, 160.0, 550.0, 240.0);
+    hole.reverse();
+    let res2b = boolean_union(&[c_cw, d_cw, hole], FillRule::NonZero)
+        .expect("CW+CW oscillating tangent union with hole must succeed");
+    let areas2b: Vec<f64> = res2b.iter().map(|c| c.signed_area()).collect();
+    assert!(
+        res2b.iter().any(|c| (c.signed_area() + 228_000.0).abs() < 20.0),
+        "missing merged outer -228000 in {areas2b:?}"
+    );
+    assert!(
+        res2b.iter().any(|c| (c.signed_area() - 24_000.0).abs() < 20.0),
+        "missing preserved counter +24000 in {areas2b:?}"
+    );
+    assert!(
+        res2b.iter().all(|c| c.signed_area().abs() < 1.0 || (c.signed_area() + 228_000.0).abs() < 20.0 || (c.signed_area() - 24_000.0).abs() < 20.0),
+        "unexpected non-sliver contour in {areas2b:?}"
+    );
+    assert!(try_find_self_intersections(&res2b).unwrap().is_empty());
+    let total_area: f64 = areas2b.iter().sum();
+    // 600x380 outer (228_000) - 300x80 hole (24_000) = 204_000 CW (-204_000).
+    assert!((total_area + 204_000.0).abs() < 20.0, "unexpected total_area={total_area}");
+
+    // 3) Sweep 48 near-tangent overlapping CW curved strokes spanning 1e-4..0.5 vertical offsets
+    //    (distinct curvature mirroring adjacent calligraphy strokes rather than identical-curve overlap).
+    for i in 0..48 {
+        let eps = 1e-4 * (1.20_f64).powi(i);
+        let p = CubicContour::new(vec![
+            CubicSegment::from_line(Point::new(120.0, 480.0), Point::new(760.0, 480.0)),
+            CubicSegment::from_line(Point::new(760.0, 480.0), Point::new(760.0, 120.0)),
+            CubicSegment::new(
+                Point::new(760.0, 120.0),
+                Point::new(520.0, 340.0),
+                Point::new(280.0, 320.0),
+                Point::new(120.0, 100.0),
+            ),
+            CubicSegment::from_line(Point::new(120.0, 100.0), Point::new(120.0, 480.0)),
+        ]);
+        let q = CubicContour::new(vec![
+            CubicSegment::from_line(Point::new(120.0, 50.0), Point::new(120.0, 110.0)),
+            CubicSegment::new(
+                Point::new(120.0, 110.0),
+                Point::new(300.0, 290.0 + eps),
+                Point::new(500.0, 290.0 - eps),
+                Point::new(760.0, 110.0),
+            ),
+            CubicSegment::from_line(Point::new(760.0, 110.0), Point::new(760.0, 50.0)),
+            CubicSegment::from_line(Point::new(760.0, 50.0), Point::new(120.0, 50.0)),
+        ]);
+        let res = boolean_union(&[p, q], FillRule::NonZero)
+            .unwrap_or_else(|e| panic!("failed at i={i} eps={eps:.3e}: {e}"));
+        assert!(
+            res.iter().any(|c| c.signed_area() < -200_000.0),
+            "missing merged outer at i={i} eps={eps:.3e}"
+        );
+        assert!(
+            try_find_self_intersections(&res).unwrap().is_empty(),
+            "self-intersection after union at i={i} eps={eps:.3e}"
+        );
+    }
+
+    // 4) Multi-stroke 五-like layout with strokes sharing T-junctions within 3e-5 of corners.
+    let wu = vec![
+        rect_cw(220.0, 620.0, 760.0, 680.0),                         // top bar
+        rect_cw(460.0, 180.0, 520.0, 620.00003),                     // center vertical touching top
+        rect_cw(290.0, 390.0, 660.0, 450.0),                         // middle horizontal
+        rect_cw(600.0, 180.0, 660.00002, 450.0 - 0.00002),           // right vertical near corner
+        rect_cw(140.0, 120.0, 860.0, 180.0 + 0.00004),               // bottom bar near corners
+    ];
+    let wu_res = boolean_union(&wu, FillRule::NonZero)
+        .expect("five-stroke 五-like union with corner T-junctions must succeed");
+    assert_eq!(wu_res.len(), 2, "五-like union must yield 1 outer + 1 preserved counter");
+    assert!(wu_res.iter().any(|c| c.signed_area() < -100_000.0));
+    assert!(
+        wu_res.iter().any(|c| (c.signed_area() - 16_800.0).abs() < 20.0),
+        "expected preserved inner counter +16800 (80x210), got {:?}",
+        wu_res.iter().map(|c| c.signed_area()).collect::<Vec<_>>()
+    );
+    assert!(try_find_self_intersections(&wu_res).unwrap().is_empty());
 }

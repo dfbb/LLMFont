@@ -6,7 +6,7 @@ use image::{ImageFormat as CrateImageFormat, Rgba, RgbaImage};
 use llmfont_core::TargetCharset;
 use llmfont_img::{
     decode_sample_image, discover_calligraphy_dataset, discover_kangxi_png_dataset, load_manifest,
-    parse_manifest_json, ImageFormat, ManifestDiagnosticKind,
+    parse_manifest_json, ImageFormat, ImgError, ManifestDiagnosticKind,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -182,4 +182,88 @@ fn discovers_real_calligraphy_and_kangxi_datasets_excluding_headers_and_duplicat
         let p = s.path.to_string_lossy();
         !p.contains("部首标题") && !p.contains("重复字头")
     }));
+}
+
+#[test]
+fn adaptive_discovery_supports_flat_single_style_and_rejects_ambiguous_multi_style() {
+    let img = synthetic_glyph_rgba();
+
+    // (1) Flat layout: <dir>/<char|U+XXXX>.<ext>
+    let flat = TempDir::new("adaptive-flat");
+    img.save_with_format(flat.path().join("永.png"), CrateImageFormat::Png)
+        .unwrap();
+    img.save_with_format(flat.path().join("U+4E00.png"), CrateImageFormat::Png)
+        .unwrap();
+    img.save_with_format(flat.path().join("u+20087.bmp"), CrateImageFormat::Bmp)
+        .unwrap();
+    fs::write(flat.path().join("README.txt"), b"ignored").unwrap();
+    let flat_samples = discover_calligraphy_dataset(flat.path(), None).expect("flat discovery");
+    assert_eq!(flat_samples.len(), 3);
+    let flat_chars: Vec<char> = flat_samples.iter().map(|s| s.character).collect();
+    assert_eq!(flat_chars, vec!['一', '永', '\u{20087}']);
+
+    // (2) Two-level single calligrapher layout: <dir>/<char>/*.<ext>
+    let single = TempDir::new("adaptive-single");
+    fs::create_dir_all(single.path().join("永")).unwrap();
+    fs::create_dir_all(single.path().join("中")).unwrap();
+    img.save_with_format(single.path().join("永/01.gif"), CrateImageFormat::Gif)
+        .unwrap();
+    img.save_with_format(single.path().join("中/02.png"), CrateImageFormat::Png)
+        .unwrap();
+    // Non-image helper file at root should not break classification.
+    fs::write(single.path().join("meta.json"), b"{}").unwrap();
+    let single_samples =
+        discover_calligraphy_dataset(single.path(), None).expect("single-style discovery");
+    assert_eq!(single_samples.len(), 2);
+    assert_eq!(single_samples[0].character, '中');
+    assert_eq!(single_samples[1].character, '永');
+
+    // Also verify real single-calligrapher directory matches explicit style query.
+    let calli_root = repo_root().join("tests/chinese-calligraphy-dataset-with-calligrapher");
+    let duobaota_dir = calli_root.join("楷-多宝塔");
+    if duobaota_dir.is_dir() {
+        let by_explicit =
+            discover_calligraphy_dataset(&calli_root, Some("楷-多宝塔")).expect("explicit style");
+        let by_direct =
+            discover_calligraphy_dataset(&duobaota_dir, None).expect("direct single-style dir");
+        assert_eq!(by_direct.len(), by_explicit.len());
+        assert!(by_direct.iter().all(|s| s.style.as_deref() == Some("楷-多宝塔")));
+    }
+
+    // (3a) Three-level multi-style root with style=None must fail loudly and list style names.
+    let multi = TempDir::new("adaptive-multi");
+    fs::create_dir_all(multi.path().join("style-a/永")).unwrap();
+    fs::create_dir_all(multi.path().join("style-b/中")).unwrap();
+    img.save_with_format(multi.path().join("style-a/永/01.gif"), CrateImageFormat::Gif)
+        .unwrap();
+    img.save_with_format(multi.path().join("style-b/中/01.gif"), CrateImageFormat::Gif)
+        .unwrap();
+    let err = discover_calligraphy_dataset(multi.path(), None).unwrap_err();
+    match err {
+        ImgError::InvalidConfig(msg) => {
+            assert!(msg.contains("style-a"), "missing style-a in error: {msg}");
+            assert!(msg.contains("style-b"), "missing style-b in error: {msg}");
+        }
+        other => panic!("expected ImgError::InvalidConfig, got {other:?}"),
+    }
+
+    // (3b) Real multi-style root with style=None also refuses to mix calligraphers.
+    if calli_root.is_dir() {
+        let err = discover_calligraphy_dataset(&calli_root, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("楷-多宝塔"), "expected 楷-多宝塔 listed in: {msg}");
+    }
+
+    // (3c) Three-level root with only one style subdir succeeds unambiguously.
+    let one_style = TempDir::new("adaptive-one-style");
+    fs::create_dir_all(one_style.path().join("only-style/永")).unwrap();
+    img.save_with_format(
+        one_style.path().join("only-style/永/01.gif"),
+        CrateImageFormat::Gif,
+    )
+    .unwrap();
+    let one_samples =
+        discover_calligraphy_dataset(one_style.path(), None).expect("one-style 3-level");
+    assert_eq!(one_samples.len(), 1);
+    assert_eq!(one_samples[0].style.as_deref(), Some("only-style"));
 }

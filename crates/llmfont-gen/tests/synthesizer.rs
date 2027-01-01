@@ -436,6 +436,7 @@ fn stage3_overflow_fallback_passes_child_skeletons_not_parent_skeleton() {
         glyphwiki_index: &idx,
         glyph_standard: GlyphStandard::Gb,
         style_pool: &style_pool,
+        style_candidates: &[],
         providers: &providers,
         seed: 7,
         sampling: SamplingConfig::default(),
@@ -548,4 +549,313 @@ fn fontdiffuser_raster96_traces_directly_without_hook() {
         GlyphProvenance::Generated { model, refs, .. }
             if model == FONTDIFFUSER_MODEL_ID && refs.iter().any(|r| r.contains("non-commercial"))
     ));
+}
+
+#[test]
+fn resolve_component_conditioning_rejects_compound_ids_and_ids_control_chars() {
+    use llmfont_gen::resolve_component_conditioning;
+
+    let mut map = BTreeMap::new();
+    // Use non-full-box 2-part layout so extract_skeleton keeps component_tree nodes instead of unwrapping a full-box alias.
+    map.insert(
+        "u56ca".to_string(),
+        "99:0:0:0:0:200:100:u2ff1-u30009-u5196-03$99:0:0:0:100:200:200:u53e3-j".to_string(),
+    );
+    map.insert(
+        "u56cb".to_string(),
+        "99:0:0:0:0:200:100:u2ff0$99:0:0:0:100:200:200:u53e3-j".to_string(),
+    );
+    map.insert(
+        "u56cc".to_string(),
+        "99:0:0:0:0:200:100:u4e00-u53e3-01$99:0:0:0:100:200:200:u53e3-j".to_string(),
+    );
+    map.insert(
+        "u9955".to_string(),
+        "99:0:0:0:0:200:100:u98df-g04$99:0:0:0:100:200:200:u53e3-j".to_string(),
+    );
+    map.insert(
+        "u9956".to_string(),
+        "99:0:0:0:0:200:100:u6c34-01$99:0:0:0:100:200:200:u6728".to_string(),
+    );
+    map.insert(
+        "u9957".to_string(),
+        "99:0:0:0:0:200:100:u706b-03$99:0:0:0:100:200:200:u3001".to_string(),
+    );
+    map.insert("u2ff1-u30009-u5196-03".to_string(), "1:0:0:20:40:180:40".to_string());
+    map.insert("u2ff0".to_string(), "1:0:0:20:80:180:80".to_string());
+    map.insert("u4e00-u53e3-01".to_string(), "1:0:0:20:120:180:120".to_string());
+    map.insert("u98df-g04".to_string(), "1:0:0:20:140:180:140".to_string());
+    map.insert("u6c34-01".to_string(), "1:0:0:20:140:180:140".to_string());
+    map.insert("u706b-03".to_string(), "1:0:0:20:140:180:140".to_string());
+    map.insert("u3001".to_string(), "1:0:0:20:140:180:140".to_string());
+    map.insert("u6728".to_string(), "1:0:0:20:140:180:140".to_string());
+    map.insert("u53e3-j".to_string(), "1:0:0:20:160:180:160".to_string());
+    let idx = GlyphWikiIndex::from_entries(map, IndexDiagnostics::default());
+    let providers = ContentRefProviders {
+        noto_serif_sc: None,
+        noto_sans_sc: None,
+        kangxi: None,
+        kangxi_excluded: None,
+        kage_index: Some(&idx),
+        kage_standard: GlyphStandard::Gb,
+        kage_style: KageStyle::Mincho,
+        kage_limits: ExpansionLimits::default(),
+    };
+
+    for (parent_cp, bad_name) in [
+        ('囊', "u2ff1-u30009-u5196-03"),
+        ('仈', "u2ff0"),
+        ('仌', "u4e00-u53e3-01"),
+    ] {
+        // Use synthetic wrapper entry names matching the map keys above.
+        let wrapper_cp = match bad_name {
+            "u2ff1-u30009-u5196-03" => '囊',
+            "u2ff0" => '\u{56CB}',
+            _ => '\u{56CC}',
+        };
+        let skel = extract_skeleton(&idx, wrapper_cp, GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+        let node = &skel.component_tree[0];
+        let (comp_cp, child_skel, child_refs) =
+            resolve_component_conditioning(parent_cp, node, &idx, GlyphStandard::Gb, &providers)
+                .unwrap();
+        assert_eq!(
+            comp_cp, parent_cp,
+            "compound/IDS component `{bad_name}` must not truncate to a bogus Unicode scalar"
+        );
+        assert_eq!(child_refs.codepoint, parent_cp);
+        assert_eq!(child_skel.variant.final_name, bad_name);
+        assert!(child_refs
+            .slots
+            .iter()
+            .all(|s| s.actual_source == llmfont_gen::ContentRefSource::Kage));
+    }
+
+    // Deformed positional radical suffixes and non-Han scalars must also stay on Kage.
+    for (wrapper_cp, node_idx, bad_name) in [
+        ('饕', 0usize, "u98df-g04"),
+        ('\u{9956}', 0usize, "u6c34-01"),
+        ('\u{9957}', 0usize, "u706b-03"),
+        ('\u{9957}', 1usize, "u3001"),
+    ] {
+        let skel = extract_skeleton(&idx, wrapper_cp, GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+        let node = &skel.component_tree[node_idx];
+        let (comp_cp, child_skel, child_refs) =
+            resolve_component_conditioning('饕', node, &idx, GlyphStandard::Gb, &providers)
+                .unwrap();
+        assert_eq!(comp_cp, '饕', "deformed/non-Han `{bad_name}` must stay on parent_cp/Kage");
+        assert_eq!(child_skel.variant.final_name, bad_name);
+        assert!(child_refs
+            .slots
+            .iter()
+            .all(|s| s.actual_source == llmfont_gen::ContentRefSource::Kage));
+    }
+
+    // Bare Unicode Han and pure regional-source suffixes still parse cleanly.
+    for (wrapper_cp, node_idx, good_name, expected_cp) in [
+        ('饕', 1usize, "u53e3-j", '口'),
+        ('\u{9956}', 1usize, "u6728", '木'),
+    ] {
+        let skel = extract_skeleton(&idx, wrapper_cp, GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+        let node = &skel.component_tree[node_idx];
+        let (comp_cp, child_skel, child_refs) =
+            resolve_component_conditioning('饕', node, &idx, GlyphStandard::Gb, &providers)
+                .unwrap();
+        assert_eq!(comp_cp, expected_cp, "valid variant `{good_name}` must parse");
+        assert_eq!(child_skel.variant.final_name, good_name);
+        assert_eq!(child_refs.codepoint, expected_cp);
+    }
+}
+
+#[test]
+fn stage3_overflow_fallback_routes_incomplete_decomposition_to_brush_fallback() {
+    let idx = composite_glyphwiki_index();
+    let base_skel = extract_skeleton(&idx, '材', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert!(base_skel.has_reliable_decomposition);
+
+    let style_pool = vec![rect_glyph('口', 150.0, 80.0, 850.0, 720.0)];
+    let providers = ContentRefProviders {
+        noto_serif_sc: None,
+        noto_sans_sc: None,
+        kangxi: None,
+        kangxi_excluded: None,
+        kage_index: Some(&idx),
+        kage_standard: GlyphStandard::Gb,
+        kage_style: KageStyle::Mincho,
+        kage_limits: ExpansionLimits::default(),
+    };
+    let cleanup = CleanupConfig::default();
+    let compression = CompressionConfig::default();
+
+    // Case 1: inline top-level strokes present even if caller sets stale has_reliable_decomposition=true.
+    let mut inline_skel = base_skel.clone();
+    inline_skel.top_level_inline_strokes = 3;
+    let req_inline = SynthesizerConditioning {
+        codepoint: '材',
+        skeleton: Some(&inline_skel),
+        glyphwiki_index: &idx,
+        glyph_standard: GlyphStandard::Gb,
+        style_pool: &style_pool,
+        style_candidates: &[],
+        providers: &providers,
+        seed: 7,
+        sampling: SamplingConfig::default(),
+        cleanup_config: &cleanup,
+        compression: &compression,
+    };
+    let mut called = false;
+    let (g1, _) = stage3_overflow_fallback(&req_inline, |_, _, _, _| {
+        called = true;
+        Ok(rect_glyph('木', 200.0, 100.0, 800.0, 700.0))
+    })
+    .unwrap();
+    assert!(!called, "must not reassemble when top_level_inline_strokes > 0");
+    assert!(matches!(g1.provenance(), GlyphProvenance::BrushFallback));
+
+    // Case 2: invalid top-level partition even if has_reliable_decomposition=true.
+    let mut bad_part_skel = base_skel;
+    bad_part_skel.has_valid_top_level_partition = false;
+    let req_bad_part = SynthesizerConditioning {
+        skeleton: Some(&bad_part_skel),
+        ..req_inline
+    };
+    let mut called2 = false;
+    let (g2, _) = stage3_overflow_fallback(&req_bad_part, |_, _, _, _| {
+        called2 = true;
+        Ok(rect_glyph('木', 200.0, 100.0, 800.0, 700.0))
+    })
+    .unwrap();
+    assert!(!called2, "must not reassemble when has_valid_top_level_partition == false");
+    assert!(matches!(g2.provenance(), GlyphProvenance::BrushFallback));
+}
+
+#[test]
+fn reassemble_tightly_aligns_generated_ink_bbox_and_mix64_seed_is_per_codepoint() {
+    use llmfont_gen::{mix64_seed, reassemble_from_components};
+
+    // Per-glyph seed determinism: independent of batch slot ordering.
+    assert_eq!(mix64_seed(42, '中'), mix64_seed(42, '中'));
+    assert_ne!(mix64_seed(42, '中'), mix64_seed(42, '永'));
+    assert_ne!(mix64_seed(42, '中'), mix64_seed(43, '中'));
+
+    let idx = composite_glyphwiki_index();
+    let skel = extract_skeleton(&idx, '材', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    // Place padded Generated sub-glyphs whose ink occupies only x=[250..750], y=[100..600].
+    let assembled = reassemble_from_components('材', &skel, &CleanupConfig::default(), |node| {
+        let raw = RawOutline::new(
+            Some('口'),
+            vec![CubicContour::new(vec![
+                CubicSegment::from_line(Point::new(250.0, 100.0), Point::new(250.0, 600.0)),
+                CubicSegment::from_line(Point::new(250.0, 600.0), Point::new(750.0, 600.0)),
+                CubicSegment::from_line(Point::new(750.0, 600.0), Point::new(750.0, 100.0)),
+                CubicSegment::from_line(Point::new(750.0, 100.0), Point::new(250.0, 100.0)),
+            ])],
+            FillRule::NonZero,
+            Some(HAN_ADVANCE_WIDTH),
+        );
+        let prov = GlyphProvenance::Generated {
+            model: "flowvecfont-ref-xl".into(),
+            refs: vec![node.resolved_name.clone()],
+            repair_round: 0,
+        };
+        Ok(CanonicalGlyph::try_new('口', raw.contours, HAN_ADVANCE_WIDTH, prov).unwrap())
+    })
+    .unwrap();
+
+    // Left component `u6728` in `composite_glyphwiki_index()` is a single horizontal bar at y=40
+    // mapped into placement x=[10..95], y=[10..190] -> root centerline y=46 (UPM y~650, height~60).
+    // Tight ink alignment against the transformed stroke bbox must stay compact around y=650
+    // and fill the left component's horizontal stroke span (~340 UPM), NOT stretch to 900 UPM height.
+    let mut bbs: Vec<_> = assembled.contours().iter().map(|c| c.bbox().unwrap()).collect();
+    bbs.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+    let left_w = bbs[0].max_x - bbs[0].min_x;
+    let left_h = bbs[0].max_y - bbs[0].min_y;
+    assert!(
+        left_w > 300.0 && left_h > 40.0 && left_h < 150.0,
+        "generated component should align tight ink bbox to transformed stroke box (got {left_w:.1}x{left_h:.1})"
+    );
+}
+
+#[test]
+fn reassemble_aligns_narrow_deformed_radicals_to_component_stroke_bbox_for_generated_and_brush() {
+    use llmfont_gen::reassemble_from_components;
+
+    // Mirrors real GlyphWiki `囑 U+56D1` / `梆 U+6886`:
+    // - Left deformed radical `u53e3-01` draws strokes only in x=24..62, y=44..132 of its local 200x200 frame,
+    //   while its parent placement box spans x=6..148, y=0..200.
+    // - Right component `u5c6c-g` draws strokes in x=30..180, y=20..180 inside x=40..200, y=0..200.
+    // Pairwise box IoU is ~0.557 (<= 0.65), so `can_reassemble_components() == true`.
+    let mut map = BTreeMap::new();
+    map.insert(
+        "u53e3-01".to_string(),
+        "1:0:0:24:44:62:44$1:0:0:24:132:62:132$1:0:0:24:44:24:132$1:0:0:62:44:62:132".to_string(),
+    );
+    map.insert(
+        "u5c6c-g".to_string(),
+        "1:0:0:30:20:180:20$1:0:0:30:180:180:180$1:0:0:30:20:30:180$1:0:0:180:20:180:180".to_string(),
+    );
+    map.insert(
+        "u56d1".to_string(),
+        "99:0:0:6:0:148:200:u53e3-01:0:0:0$99:0:0:40:0:200:200:u5c6c-g:0:0:0".to_string(),
+    );
+    let idx = GlyphWikiIndex::from_entries(map, IndexDiagnostics::default());
+    let skel = extract_skeleton(&idx, '囑', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
+    assert!(skel.can_reassemble_components());
+
+    // Expected transformed left stroke box in parent 200x200 space:
+    // sx = 142/200 = 0.71, so x=[6 + 24*0.71, 6 + 62*0.71] = [23.04, 50.02] -> UPM [115..250] (+-30 pad -> [85..280]).
+    // Right component transformed x=[40 + 30*0.8, 40 + 180*0.8] = [64, 184] -> UPM [320..920] (+-30 pad -> [290..950]).
+    let make_rect = |ch: char, x0: f64, y0: f64, x1: f64, y1: f64, prov: GlyphProvenance| {
+        let raw = RawOutline::new(
+            Some(ch),
+            vec![CubicContour::new(vec![
+                CubicSegment::from_line(Point::new(x0, y0), Point::new(x0, y1)),
+                CubicSegment::from_line(Point::new(x0, y1), Point::new(x1, y1)),
+                CubicSegment::from_line(Point::new(x1, y1), Point::new(x1, y0)),
+                CubicSegment::from_line(Point::new(x1, y0), Point::new(x0, y0)),
+            ])],
+            FillRule::NonZero,
+            Some(HAN_ADVANCE_WIDTH),
+        );
+        cleanup_outline(&raw, prov, MetricsPolicy::HanCentered1000, &CleanupConfig::default()).unwrap()
+    };
+
+    for prov_kind in ["generated", "brush_fallback"] {
+        let assembled = reassemble_from_components('囑', &skel, &CleanupConfig::default(), |node| {
+            let prov = if prov_kind == "generated" {
+                GlyphProvenance::Generated {
+                    model: "flowvecfont-ref-xl".into(),
+                    refs: vec![node.resolved_name.clone()],
+                    repair_round: 0,
+                }
+            } else {
+                GlyphProvenance::BrushFallback
+            };
+            // Simulate HanCentered1000-shifted standalone left radical (centered around x=405..595)
+            // vs full-width right component.
+            if node.resolved_name == "u53e3-01" {
+                Ok(make_rect('口', 405.0, 200.0, 595.0, 640.0, prov))
+            } else {
+                Ok(make_rect('屬', 150.0, 60.0, 850.0, 740.0, prov))
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            assembled.contour_count(),
+            2,
+            "{prov_kind}: narrow left radical must not inflate/shift onto right component (contours={})",
+            assembled.contour_count()
+        );
+        let mut bbs: Vec<_> = assembled.contours().iter().map(|c| c.bbox().unwrap()).collect();
+        bbs.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+        let (left_bb, right_bb) = (bbs[0], bbs[1]);
+        assert!(
+            left_bb.max_x <= right_bb.min_x + 5.0,
+            "{prov_kind}: left radical ({left_bb:?}) overlaps right component ({right_bb:?})"
+        );
+        assert!(
+            left_bb.min_x >= 60.0 && left_bb.max_x <= 300.0,
+            "{prov_kind}: left radical x span out of true KAGE bounds: {left_bb:?}"
+        );
+    }
 }

@@ -101,11 +101,14 @@ fn stage_noto_dir(dir: &Path, charset: &TargetCharset) {
         );
     }
     let manifest = NotoPinManifest {
-        serif_sc: "NotoSerifSC-Regular.ttf".into(),
-        sans_sc: "NotoSansSC-Regular.ttf".into(),
-        serif: "NotoSerif-Regular.ttf".into(),
-        sans: "NotoSans-Regular.ttf".into(),
-        symbols: "NotoSansSymbols-Regular.ttf".into(),
+        slots: llmfont_ttf::NotoPinManifest {
+            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
+            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
+            serif: Some("NotoSerif-Regular.ttf".into()),
+            sans: Some("NotoSans-Regular.ttf".into()),
+            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
+            math: None,
+        },
         packages,
     };
     fs::write(

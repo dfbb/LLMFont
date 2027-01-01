@@ -445,27 +445,42 @@ impl StarVectorTokenizer {
         Ok(out)
     }
 
+    /// Append decoded raw bytes for a single token id (matching [`Self::decode`] byte-for-byte)
+    /// so autoregressive loops can scan stop markers incrementally in `O(T)` time.
+    pub fn push_decoded_token_bytes(
+        &self,
+        id: u32,
+        skip_special_tokens: bool,
+        out: &mut Vec<u8>,
+    ) -> VecResult<()> {
+        if skip_special_tokens && self.special_ids.contains(&id) {
+            return Ok(());
+        }
+        let tok = self.id_to_token.get(&id).ok_or_else(|| {
+            VecError::Tokenizer(format!(
+                "token id {id} out of range (vocab {})",
+                self.total_vocab_size
+            ))
+        })?;
+        if self.special_ids.contains(&id) {
+            out.extend_from_slice(tok.as_bytes());
+            return Ok(());
+        }
+        for ch in tok.chars() {
+            if let Some(&b) = self.char_to_byte.get(&ch) {
+                out.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        Ok(())
+    }
+
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> VecResult<String> {
         let mut bytes = Vec::new();
         for &id in ids {
-            if skip_special_tokens && self.special_ids.contains(&id) {
-                continue;
-            }
-            let tok = self.id_to_token.get(&id).ok_or_else(|| {
-                VecError::Tokenizer(format!("token id {id} out of range (vocab {})", self.total_vocab_size))
-            })?;
-            if self.special_ids.contains(&id) {
-                bytes.extend_from_slice(tok.as_bytes());
-                continue;
-            }
-            for ch in tok.chars() {
-                if let Some(&b) = self.char_to_byte.get(&ch) {
-                    bytes.push(b);
-                } else {
-                    let mut buf = [0u8; 4];
-                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-            }
+            self.push_decoded_token_bytes(id, skip_special_tokens, &mut bytes)?;
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }

@@ -133,8 +133,6 @@ pub struct StyleStats {
     pub sample_count: usize,
     pub mean_ink_ratio: f64,
     pub std_ink_ratio: f64,
-    pub mean_contour_to_stroke_ratio: f64,
-    pub min_contour_to_stroke_ratio: f64,
     pub mean_centroid_offset_x: f64,
     pub mean_centroid_offset_y: f64,
     /// In `[0.0, 1.0]`; `0.0` = discrete regular style, higher = connected cursive brushwork.
@@ -147,8 +145,6 @@ impl Default for StyleStats {
             sample_count: 0,
             mean_ink_ratio: 0.25,
             std_ink_ratio: 0.12,
-            mean_contour_to_stroke_ratio: 1.0,
-            min_contour_to_stroke_ratio: 0.5,
             mean_centroid_offset_x: 0.0,
             mean_centroid_offset_y: 0.0,
             cursive_connectivity: 0.0,
@@ -189,8 +185,9 @@ impl StyleStats {
                     .iter()
                     .filter(|c| c.signed_area() < -MIN_CONTOUR_AREA)
                     .count();
-                if skel.stroke_count >= 2 && outer_count > 0 {
-                    contour_ratios.push(outer_count as f64 / skel.stroke_count as f64);
+                let expected_cc = resolved_expected_cc(skel);
+                if expected_cc >= 2 && outer_count > 0 {
+                    contour_ratios.push(outer_count as f64 / expected_cc as f64);
                 }
             }
         }
@@ -203,21 +200,17 @@ impl StyleStats {
             .sum::<f64>()
             / n;
 
-        let (mean_ratio, min_ratio, connectivity) = if contour_ratios.is_empty() {
-            (1.0, 0.5, 0.0)
+        let connectivity = if contour_ratios.is_empty() {
+            0.0
         } else {
             let mr = contour_ratios.iter().sum::<f64>() / (contour_ratios.len() as f64);
-            let min_r = contour_ratios.iter().copied().fold(f64::INFINITY, f64::min);
-            let conn = (1.0 - (mr - 0.15) / 0.55).clamp(0.0, 1.0);
-            (mr, min_r, conn)
+            (1.0 - (mr - 0.15) / 0.55).clamp(0.0, 1.0)
         };
 
         Self {
             sample_count: samples.len(),
             mean_ink_ratio: mean_ink,
             std_ink_ratio: var_ink.sqrt(),
-            mean_contour_to_stroke_ratio: mean_ratio,
-            min_contour_to_stroke_ratio: min_ratio,
             mean_centroid_offset_x: cx_sum / n,
             mean_centroid_offset_y: cy_sum / n,
             cursive_connectivity: connectivity,
@@ -239,8 +232,6 @@ pub struct QualityGateConfig {
     pub min_fragment_area: f64,
     pub max_fragment_area_ratio: f64,
     pub detached_fragment_gap: f64,
-    pub min_contour_to_stroke_ratio: f64,
-    pub max_contour_to_stroke_ratio: f64,
     pub fail_on_missing_extrema: bool,
     pub max_routine_strokes: usize,
     pub max_routine_segments: usize,
@@ -261,8 +252,6 @@ impl Default for QualityGateConfig {
             min_fragment_area: 400.0,
             max_fragment_area_ratio: 0.015,
             detached_fragment_gap: 40.0,
-            min_contour_to_stroke_ratio: 0.45,
-            max_contour_to_stroke_ratio: 2.5,
             fail_on_missing_extrema: true,
             max_routine_strokes: 36,
             max_routine_segments: 512,
@@ -670,40 +659,61 @@ fn audit_contours_impl(
                     min_component_coverage = Some(min_c);
                     mean_component_coverage = Some(mean_c);
                 }
+
+                if let Some(stroke_cov) = evaluate_stroke_centerline_coverage(bmp, &skel.strokes) {
+                    if stroke_cov.missing_ratio > 0.30 || stroke_cov.max_consecutive_low_ink >= 3 {
+                        defects.push(GlyphDefect::new(
+                            DefectKind::MissingComponent,
+                            DefectSeverity::Error,
+                            format!(
+                                "stroke centerline coverage missing {}/{} strokes ({:.1}%, max consecutive low-ink={})",
+                                stroke_cov.missing_strokes,
+                                stroke_cov.total_strokes,
+                                stroke_cov.missing_ratio * 100.0,
+                                stroke_cov.max_consecutive_low_ink,
+                            ),
+                            Some("stroke_centerline".into()),
+                        ));
+                    }
+                }
             }
 
-            // Stroke/contour ratio with style-aware cursive tolerance.
-            if skel.stroke_count >= 2 && outer_contour_count > 0 {
-                let ratio = outer_contour_count as f64 / skel.stroke_count as f64;
-                let min_ratio = effective_min_contour_ratio(style_stats, config);
-                let max_ratio = config.max_contour_to_stroke_ratio;
-                let coverage_ok = min_component_coverage
-                    .map(|c| c >= config.min_component_coverage)
-                    .unwrap_or(true);
-                let allow_cursive_merge =
-                    style_stats.cursive_connectivity >= 0.45 && coverage_ok;
+            // Physically isomorphic stroke-merge & fragmentation checks using expected
+            // connected components rather than raw outer_contour / stroke_count ratio.
+            let expected_cc = resolved_expected_cc(skel);
+            let coverage_ok = min_component_coverage
+                .map(|c| c >= config.min_component_coverage)
+                .unwrap_or(true);
+            let allow_cursive_merge = style_stats.cursive_connectivity >= 0.45 && coverage_ok;
 
-                if ratio < min_ratio && !allow_cursive_merge {
+            if expected_cc >= 2 && outer_contour_count > 0 && !allow_cursive_merge {
+                let min_expected_outer = expected_min_outer_contours(expected_cc, style_stats);
+                if outer_contour_count < min_expected_outer
+                    && has_ink_merge_anomaly(ink_ratio, effective_max_ink, style_stats)
+                {
                     defects.push(GlyphDefect::new(
                         DefectKind::MergedStrokes,
                         DefectSeverity::Error,
                         format!(
-                            "outer contour/stroke ratio {ratio:.2} ({outer_contour_count}/{}) below {min_ratio:.2}",
-                            skel.stroke_count
-                        ),
-                        None,
-                    ));
-                } else if ratio > max_ratio {
-                    defects.push(GlyphDefect::new(
-                        DefectKind::BrokenStrokes,
-                        DefectSeverity::Error,
-                        format!(
-                            "outer contour/stroke ratio {ratio:.2} ({outer_contour_count}/{}) exceeds {max_ratio:.2}",
-                            skel.stroke_count
+                            "outer contour count {outer_contour_count} below expected lower bound {min_expected_outer} (expected_cc={expected_cc}) with ink merge anomaly (ink={ink_ratio:.3})"
                         ),
                         None,
                     ));
                 }
+            }
+
+            let max_broken_contours = skel.stroke_count.saturating_mul(2).saturating_add(2);
+            if skel.stroke_count >= 2 && outer_contour_count > max_broken_contours {
+                let ratio = outer_contour_count as f64 / skel.stroke_count as f64;
+                defects.push(GlyphDefect::new(
+                    DefectKind::BrokenStrokes,
+                    DefectSeverity::Error,
+                    format!(
+                        "outer contour/stroke ratio {ratio:.2} ({outer_contour_count}/{}) exceeds broken limit {max_broken_contours}",
+                        skel.stroke_count
+                    ),
+                    None,
+                ));
             }
         }
     } else {
@@ -782,14 +792,30 @@ fn audit_contours_impl(
     }
 }
 
-fn effective_min_contour_ratio(style_stats: &StyleStats, config: &QualityGateConfig) -> f64 {
-    if style_stats.sample_count > 0 && style_stats.cursive_connectivity > 0.0 {
-        let floor = (style_stats.min_contour_to_stroke_ratio * 0.7).max(0.08);
-        config
-            .min_contour_to_stroke_ratio
-            .min(floor)
+fn resolved_expected_cc(skel: &StructuralSkeleton) -> usize {
+    if skel.expected_connected_components > 0 {
+        skel.expected_connected_components
     } else {
-        config.min_contour_to_stroke_ratio
+        llmfont_kage::estimate_connected_components(&skel.strokes)
+    }
+}
+
+fn expected_min_outer_contours(expected_cc: usize, style_stats: &StyleStats) -> usize {
+    let relaxed = 0.6 * (1.0 - 0.6 * style_stats.cursive_connectivity.clamp(0.0, 1.0));
+    ((expected_cc as f64) * relaxed.max(0.2)).floor().max(2.0) as usize
+}
+
+fn has_ink_merge_anomaly(ink_ratio: f64, effective_max_ink: f64, style_stats: &StyleStats) -> bool {
+    if ink_ratio > effective_max_ink {
+        return true;
+    }
+    if style_stats.sample_count > 0 {
+        let relative_cap = (style_stats.mean_ink_ratio + 2.5 * style_stats.std_ink_ratio)
+            .max(style_stats.mean_ink_ratio * 1.8)
+            .max(0.32);
+        ink_ratio > relative_cap
+    } else {
+        ink_ratio > 0.48
     }
 }
 
@@ -846,6 +872,180 @@ fn placement_box_ink_coverage(bmp: &GrayBitmap, pbox: PlacementBox) -> f64 {
     } else {
         ink as f64 / total as f64
     }
+}
+
+struct StrokeCoverageSummary {
+    total_strokes: usize,
+    missing_strokes: usize,
+    missing_ratio: f64,
+    max_consecutive_low_ink: usize,
+}
+
+fn bitmap_ink_bbox(bmp: &GrayBitmap) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for y in 0..bmp.height {
+        for x in 0..bmp.width {
+            if bmp.get(x, y) >= INK_THRESHOLD {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if found {
+        Some((
+            min_x as f64 + 0.5,
+            min_y as f64 + 0.5,
+            max_x as f64 + 0.5,
+            max_y as f64 + 0.5,
+        ))
+    } else {
+        None
+    }
+}
+
+fn evaluate_stroke_centerline_coverage(
+    bmp: &GrayBitmap,
+    strokes: &[llmfont_kage::ExpandedStroke],
+) -> Option<StrokeCoverageSummary> {
+    const RADIUS: i32 = 4;
+    const MIN_STROKE_HIT_FRAC: f64 = 0.40;
+    const LOW_INK_STROKE_FRAC: f64 = 0.20;
+    const MIN_ALIGN_EXTENT: f64 = 10.0;
+
+    if strokes.is_empty() || bmp.width == 0 || bmp.height == 0 {
+        return None;
+    }
+
+    let polylines: Vec<Vec<[f64; 2]>> = strokes
+        .iter()
+        .map(|s| llmfont_kage::stroke_centerline(&s.primitive))
+        .filter(|pts| !pts.is_empty())
+        .collect();
+    if polylines.is_empty() {
+        return None;
+    }
+
+    let total_strokes = polylines.len();
+    let Some((ix0, iy0, ix1, iy1)) = bitmap_ink_bbox(bmp) else {
+        return Some(StrokeCoverageSummary {
+            total_strokes,
+            missing_strokes: total_strokes,
+            missing_ratio: 1.0,
+            max_consecutive_low_ink: total_strokes,
+        });
+    };
+
+    let mut sx0 = f64::INFINITY;
+    let mut sy0 = f64::INFINITY;
+    let mut sx1 = f64::NEG_INFINITY;
+    let mut sy1 = f64::NEG_INFINITY;
+    for pts in &polylines {
+        for &p in pts {
+            sx0 = sx0.min(p[0]);
+            sy0 = sy0.min(p[1]);
+            sx1 = sx1.max(p[0]);
+            sy1 = sy1.max(p[1]);
+        }
+    }
+    let skel_w = sx1 - sx0;
+    let skel_h = sy1 - sy0;
+    let ink_w = ix1 - ix0;
+    let ink_h = iy1 - iy0;
+    let ink_cx = 0.5 * (ix0 + ix1);
+    let ink_cy = 0.5 * (iy0 + iy1);
+
+    let map_to_px = |p: [f64; 2]| -> (f64, f64) {
+        let px = if skel_w >= MIN_ALIGN_EXTENT {
+            ix0 + ((p[0] - sx0) / skel_w) * ink_w
+        } else {
+            ink_cx
+        };
+        let py = if skel_h >= MIN_ALIGN_EXTENT {
+            iy0 + ((p[1] - sy0) / skel_h) * ink_h
+        } else {
+            ink_cy
+        };
+        (px, py)
+    };
+
+    let mut missing_strokes = 0usize;
+    let mut cur_low = 0usize;
+    let mut max_consecutive_low_ink = 0usize;
+
+    for pts in &polylines {
+        let mut samples = 0usize;
+        let mut hits = 0usize;
+
+        let check_sample = |px_f: f64, py_f: f64| -> bool {
+            let px = px_f.floor() as i32;
+            let py = py_f.floor() as i32;
+            if px + RADIUS < 0
+                || py + RADIUS < 0
+                || px - RADIUS >= bmp.width as i32
+                || py - RADIUS >= bmp.height as i32
+            {
+                return false;
+            }
+            let x_lo = (px - RADIUS).max(0) as u32;
+            let x_hi = (px + RADIUS).min(bmp.width as i32 - 1).max(0) as u32;
+            let y_lo = (py - RADIUS).max(0) as u32;
+            let y_hi = (py + RADIUS).min(bmp.height as i32 - 1).max(0) as u32;
+            for y in y_lo..=y_hi {
+                for x in x_lo..=x_hi {
+                    if bmp.get(x, y) >= INK_THRESHOLD {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        if pts.len() == 1 {
+            samples = 1;
+            let (px, py) = map_to_px(pts[0]);
+            if check_sample(px, py) {
+                hits = 1;
+            }
+        } else {
+            for seg in pts.windows(2) {
+                let (ax, ay) = map_to_px(seg[0]);
+                let (bx, by) = map_to_px(seg[1]);
+                let steps = (bx - ax).hypot(by - ay).ceil().max(1.0) as usize;
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    samples += 1;
+                    if check_sample(ax + (bx - ax) * t, ay + (by - ay) * t) {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+
+        let frac = hits as f64 / samples.max(1) as f64;
+        if frac < MIN_STROKE_HIT_FRAC {
+            missing_strokes += 1;
+        }
+        if frac < LOW_INK_STROKE_FRAC {
+            cur_low += 1;
+            max_consecutive_low_ink = max_consecutive_low_ink.max(cur_low);
+        } else {
+            cur_low = 0;
+        }
+    }
+
+    Some(StrokeCoverageSummary {
+        total_strokes,
+        missing_strokes,
+        missing_ratio: missing_strokes as f64 / total_strokes as f64,
+        max_consecutive_low_ink,
+    })
 }
 
 fn count_detached_fragments(

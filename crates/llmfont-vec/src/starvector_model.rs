@@ -14,6 +14,13 @@ use crate::starvector_tokenizer::{
 };
 
 const ADAPTER_NORM_EPS: f32 = 1e-5;
+const SVG_END_TAG: &[u8] = b"</svg>";
+const REPETITION_WINDOW: usize = 64;
+
+fn default_repetition_penalty() -> f32 {
+    1.10
+}
+
 const SPECIAL_MARKERS: [&str; 6] = [
     "[PAD]",
     "<svg-start>",
@@ -29,14 +36,18 @@ pub struct StarVectorGenConfig {
     pub prompt: String,
     pub max_new_tokens: usize,
     pub temperature: f32,
+    /// HuggingFace-style repetition penalty (`>= 1.0`) applied over the recent generated window.
+    #[serde(default = "default_repetition_penalty")]
+    pub repetition_penalty: f32,
 }
 
 impl Default for StarVectorGenConfig {
     fn default() -> Self {
         Self {
             prompt: "<svg".into(),
-            max_new_tokens: 1024,
+            max_new_tokens: 4096,
             temperature: 0.0,
+            repetition_penalty: default_repetition_penalty(),
         }
     }
 }
@@ -130,11 +141,13 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
     [cubic(t + 1.0), cubic(t), cubic(t - 1.0), cubic(t - 2.0)]
 }
 
-/// Extract and strictly validate StarVector SVG output through `llmfont_core::parse_svg`.
+/// Extract and validate StarVector SVG output through `llmfont_core::parse_generative_svg`.
 ///
 /// Strips only known leading/trailing StarVector control tokens (`<svg-start>`, `<svg-end>`,
-/// `<|endoftext|>`, `[PAD]`, etc.); rejects missing `<svg` / `</svg>` truncation, DTDs,
-/// external references, unclosed paths, and unsupported elements.
+/// `<|endoftext|>`, `[PAD]`, etc.); infers `viewBox` from `width`/`height` when absent, allows
+/// overlapping independent `<path>` bboxes (resolved downstream via `boolean_union`), converts
+/// basic shape primitives to closed contours, and still rejects missing `<svg` / `</svg>`
+/// truncation, DTDs, external references, unclosed paths, and unsupported elements.
 pub fn parse_starvector_svg(raw_output: &str, codepoint: char) -> VecResult<RawOutline> {
     let mut s = raw_output.trim();
     loop {
@@ -159,18 +172,21 @@ pub fn parse_starvector_svg(raw_output: &str, codepoint: char) -> VecResult<RawO
             reason: "StarVector output does not start with <svg".into(),
         });
     }
-    if !s.ends_with("</svg>") {
+    let Some(end_idx) = s.find("</svg>") else {
         return Err(VecError::VectorizationFailed {
             source_id: String::new(),
             rank: 0,
             reason: "StarVector output is truncated or missing closing </svg>".into(),
         });
-    }
+    };
+    let s = &s[..end_idx + "</svg>".len()];
 
-    llmfont_core::parse_svg(s, Some(codepoint)).map_err(|e| VecError::VectorizationFailed {
-        source_id: String::new(),
-        rank: 0,
-        reason: format!("strict SVG subset rejected StarVector output: {e}"),
+    llmfont_core::parse_generative_svg(s, Some(codepoint)).map_err(|e| {
+        VecError::VectorizationFailed {
+            source_id: String::new(),
+            rank: 0,
+            reason: format!("generative SVG parser rejected StarVector output: {e}"),
+        }
     })
 }
 
@@ -570,7 +586,7 @@ impl StarVectorModel {
     fn forward_lm_hidden(
         &self,
         embeds: &Array,
-        kv_cache: &mut Vec<(Array, Array)>,
+        mut kv_cache: KvCacheRef<'_>,
         offset: usize,
     ) -> VecResult<Array> {
         let shape = embeds.shape();
@@ -583,6 +599,16 @@ impl StarVectorModel {
         let scale = (hd as f32).powf(-0.5);
         let eps = self.config.lm_layer_norm_eps;
         let mask_mode = if s > 1 { "causal" } else { "" };
+
+        if let KvCacheRef::Update(ref slice) = kv_cache {
+            if slice.len() != self.weights.lm_layers.len() {
+                return Err(VecError::ModelLoad(format!(
+                    "KV cache length {} does not match LM layer count {}",
+                    slice.len(),
+                    self.weights.lm_layers.len()
+                )));
+            }
+        }
 
         let mut x = embeds.clone();
         for (i, l) in self.weights.lm_layers.iter().enumerate() {
@@ -602,14 +628,17 @@ impl StarVectorModel {
                 .reshape(&[b, s, n_kv, hd])?
                 .transpose_axes(&[0, 2, 1, 3])?;
 
-            let (k_full, v_full) = if i < kv_cache.len() {
-                let kf = Array::concatenate(&[kv_cache[i].0.clone(), k], 2)?;
-                let vf = Array::concatenate(&[kv_cache[i].1.clone(), v], 2)?;
-                kv_cache[i] = (kf.clone(), vf.clone());
-                (kf, vf)
-            } else {
-                kv_cache.push((k.clone(), v.clone()));
-                (k, v)
+            let (k_full, v_full) = match &mut kv_cache {
+                KvCacheRef::Init(vec) => {
+                    vec.push((k.clone(), v.clone()));
+                    (k, v)
+                }
+                KvCacheRef::Update(slice) => {
+                    let kf = Array::concatenate(&[slice[i].0.clone(), k], 2)?;
+                    let vf = Array::concatenate(&[slice[i].1.clone(), v], 2)?;
+                    slice[i] = (kf.clone(), vf.clone());
+                    (kf, vf)
+                }
             };
 
             let total_len = k_full.shape()[2];
@@ -649,12 +678,13 @@ impl StarVectorModel {
     /// and populated per-layer KV cache.
     pub fn prefill_lm(&self, inputs_embeds: &Array) -> VecResult<(Array, Vec<(Array, Array)>)> {
         let mut kv_cache = Vec::with_capacity(self.config.num_hidden_layers);
-        let hidden = self.forward_lm_hidden(inputs_embeds, &mut kv_cache, 0)?;
+        let hidden = self.forward_lm_hidden(inputs_embeds, KvCacheRef::Init(&mut kv_cache), 0)?;
         let logits = hidden.linear(&self.weights.embed_tokens, None)?;
         Ok((logits, kv_cache))
     }
 
-    /// Run one cached StarCoder2 decode step for `token_ids` `[B, S_new]` at position `offset`.
+    /// Run one cached StarCoder2 decode step for `token_ids` `[B, S_new]` at position `offset`,
+    /// updating `kv_cache` in place with zero Vec cloning.
     pub fn decode_step_lm(
         &self,
         token_ids: &Array,
@@ -662,11 +692,7 @@ impl StarVectorModel {
         offset: usize,
     ) -> VecResult<Array> {
         let embeds = self.weights.embed_tokens.embedding(token_ids)?;
-        let mut cache_vec = kv_cache.to_vec();
-        let hidden = self.forward_lm_hidden(&embeds, &mut cache_vec, offset)?;
-        for (dst, src) in kv_cache.iter_mut().zip(cache_vec) {
-            *dst = src;
-        }
+        let hidden = self.forward_lm_hidden(&embeds, KvCacheRef::Update(kv_cache), offset)?;
         Ok(hidden.linear(&self.weights.embed_tokens, None)?)
     }
 
@@ -680,6 +706,12 @@ impl StarVectorModel {
             return Err(VecError::InvalidConfig(
                 "max_new_tokens must be > 0".into(),
             ));
+        }
+        if !gen_cfg.repetition_penalty.is_finite() || gen_cfg.repetition_penalty < 1.0 {
+            return Err(VecError::InvalidConfig(format!(
+                "repetition_penalty must be finite and >= 1.0, got {}",
+                gen_cfg.repetition_penalty
+            )));
         }
         let pix = preprocess_sample_for_siglip(sample, self.config.image_size)?;
         let model_dtype = self.weights.embed_tokens.dtype();
@@ -700,7 +732,7 @@ impl StarVectorModel {
         let inputs = Array::concatenate(&[cond_embeds, prompt_embeds], 1)?;
 
         let mut kv_cache = Vec::with_capacity(self.config.num_hidden_layers);
-        let prefill_hidden = self.forward_lm_hidden(&inputs, &mut kv_cache, 0)?;
+        let prefill_hidden = self.forward_lm_hidden(&inputs, KvCacheRef::Init(&mut kv_cache), 0)?;
         let seq_len = inputs.shape()[1];
         let h_dim = self.config.hidden_size;
         let last_hidden = prefill_hidden.slice(
@@ -714,25 +746,56 @@ impl StarVectorModel {
         let vocab_rows = self.tokenizer.vocab_size();
         let sp = self.tokenizer.special_tokens();
         let eos_id = self.tokenizer.vocab().get("<|endoftext|>").copied();
-        let mut generated = prompt_ids;
+        let mut exempt_ids = vec![sp.svg_end, sp.pad];
+        if let Some(eos) = eos_id {
+            exempt_ids.push(eos);
+        }
+        let mut decoded_bytes = Vec::new();
+        for &id in &prompt_ids {
+            self.tokenizer
+                .push_decoded_token_bytes(id, true, &mut decoded_bytes)?;
+        }
+        let mut generated_only: Vec<u32> = Vec::new();
 
         for offset in (seq_len..).take(gen_cfg.max_new_tokens) {
-            let next_id = sample_greedy_token(&last_logits, vocab_rows)?;
+            let recent_start = generated_only.len().saturating_sub(REPETITION_WINDOW);
+            let next_id = sample_next_token(
+                &last_logits,
+                vocab_rows,
+                &generated_only[recent_start..],
+                gen_cfg.repetition_penalty,
+                &exempt_ids,
+            )?;
             if next_id == sp.svg_end || Some(next_id) == eos_id || next_id == sp.pad {
                 break;
             }
-            generated.push(next_id);
-            let decoded = self.tokenizer.decode(&generated, true)?;
-            if decoded.contains("</svg>") {
-                return Ok(decoded);
+            generated_only.push(next_id);
+            let prev_len = decoded_bytes.len();
+            self.tokenizer
+                .push_decoded_token_bytes(next_id, true, &mut decoded_bytes)?;
+            if decoded_bytes.len() > prev_len {
+                let scan_start = prev_len.saturating_sub(SVG_END_TAG.len() - 1);
+                if let Some(rel) = find_subslice(&decoded_bytes[scan_start..], SVG_END_TAG) {
+                    decoded_bytes.truncate(scan_start + rel + SVG_END_TAG.len());
+                    return Ok(String::from_utf8_lossy(&decoded_bytes).into_owned());
+                }
+            }
+            if has_degenerate_ngram_loop(&generated_only) {
+                return Err(VecError::VectorizationFailed {
+                    source_id: String::new(),
+                    rank: 0,
+                    reason: format!(
+                        "StarVector entered a degenerate repetition loop after {} tokens",
+                        generated_only.len()
+                    ),
+                });
             }
             let step_tok = Array::from_i32(&[next_id as i32], &[1, 1])?;
             last_logits = self.decode_step_lm(&step_tok, &mut kv_cache, offset)?;
             eval_kv_and_logits(&last_logits, &kv_cache)?;
         }
 
-        let decoded = self.tokenizer.decode(&generated, true)?;
-        Ok(decoded)
+        Ok(String::from_utf8_lossy(&decoded_bytes).into_owned())
     }
 
     /// Explicitly drop model weights and flush the Metal buffer cache between stages.
@@ -740,6 +803,73 @@ impl StarVectorModel {
         release_stage_and_clear(self.weights.into_arrays())?;
         Ok(())
     }
+}
+
+enum KvCacheRef<'a> {
+    Init(&'a mut Vec<(Array, Array)>),
+    Update(&'a mut [(Array, Array)]),
+}
+
+/// Apply HuggingFace-style set-based repetition penalty to logits over `recent_tokens`,
+/// skipping any token IDs in `exempt_ids` (e.g. `<svg-end>`, EOS, `[PAD]`).
+pub fn apply_repetition_penalty(
+    logits: &mut [f32],
+    recent_tokens: &[u32],
+    penalty: f32,
+    exempt_ids: &[u32],
+) {
+    if penalty <= 1.0 || recent_tokens.is_empty() {
+        return;
+    }
+    for (i, &tok) in recent_tokens.iter().enumerate() {
+        if recent_tokens[..i].contains(&tok) || exempt_ids.contains(&tok) {
+            continue;
+        }
+        let idx = tok as usize;
+        if let Some(score) = logits.get_mut(idx) {
+            if *score > 0.0 {
+                *score /= penalty;
+            } else {
+                *score *= penalty;
+            }
+        }
+    }
+}
+
+/// Detect degenerate consecutive repetition loops in newly generated token IDs:
+/// - 1-gram repeated >= 24 consecutive times
+/// - 2..=3-gram repeated >= 12 consecutive times
+/// - 4..=64-gram repeated >= 4 consecutive times
+pub fn has_degenerate_ngram_loop(generated: &[u32]) -> bool {
+    let len = generated.len();
+    for n in 1..=64usize {
+        let min_repeats = if n == 1 {
+            24
+        } else if n <= 3 {
+            12
+        } else {
+            4
+        };
+        let Some(total) = n.checked_mul(min_repeats) else {
+            continue;
+        };
+        if total > len {
+            continue;
+        }
+        let tail = &generated[len - total..];
+        let pat = &tail[total - n..];
+        if tail.chunks_exact(n).all(|chunk| chunk == pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn eval_kv_and_logits(logits: &Array, kv_cache: &[(Array, Array)]) -> VecResult<()> {
@@ -753,12 +883,35 @@ fn eval_kv_and_logits(logits: &Array, kv_cache: &[(Array, Array)]) -> VecResult<
     Ok(())
 }
 
-fn sample_greedy_token(logits_1x1xv: &Array, vocab_rows: usize) -> VecResult<u32> {
-    let id = logits_1x1xv
+fn sample_next_token(
+    logits_1x1xv: &Array,
+    vocab_rows: usize,
+    recent_tokens: &[u32],
+    repetition_penalty: f32,
+    exempt_ids: &[u32],
+) -> VecResult<u32> {
+    if repetition_penalty <= 1.0 || recent_tokens.is_empty() {
+        let id = logits_1x1xv
+            .reshape(&[vocab_rows])?
+            .argmax(false)?
+            .item_i32()?;
+        return u32::try_from(id)
+            .map_err(|_| VecError::ModelLoad(format!("negative argmax token id {id}")));
+    }
+    let mut logits = logits_1x1xv
         .reshape(&[vocab_rows])?
-        .argmax(false)?
-        .item_i32()?;
-    u32::try_from(id).map_err(|_| VecError::ModelLoad(format!("negative argmax token id {id}")))
+        .astype(DType::Float32)?
+        .to_vec_f32()?;
+    apply_repetition_penalty(&mut logits, recent_tokens, repetition_penalty, exempt_ids);
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &val) in logits.iter().enumerate() {
+        if val > best_val {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    Ok(best_idx as u32)
 }
 
 /// Path A `StarVector-8B` vectorizer backend implementing `VectorizerBackend`.

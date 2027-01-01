@@ -2,17 +2,30 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kurbo::{Affine, Point as KPoint};
+use kurbo::{Affine, Point as KPoint, Shape};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::glyph::{
     BBox, CubicContour, CubicSegment, FillRule, Point, RawOutline, CANONICAL_ASCENDER,
-    CANONICAL_UPEM,
+    CANONICAL_UPEM, MIN_CONTOUR_AREA,
 };
 
 const SVG_CLOSURE_TOL: f64 = 1e-3;
 const SVG_MAX_DEPTH: usize = 64;
+const BEZIER_KAPPA: f64 = 0.552_284_749_830_793_6; // 4 * (sqrt(2) - 1) / 3
+
+/// Controls strictness of SVG outline parsing while keeping security invariants enforced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SvgParseMode {
+    /// Strict single-layer filled-path subset for curated assets like `kangxi-1716`.
+    #[default]
+    StrictAsset,
+    /// Generative-model SVG import (e.g. StarVector-8B): infers `viewBox` from `width`/`height`,
+    /// allows overlapping `<path>` bboxes (resolved downstream via `boolean_union`), accepts common
+    /// StarVector attributes, and converts basic shape primitives into closed contours.
+    Generative,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ViewBox {
@@ -127,6 +140,22 @@ fn parse_hex_char(s: &str) -> CoreResult<char> {
 /// using the pinned mapping `x_upm = (x - min_x) * 1000 / width`,
 /// `y_upm = 880 - (y - min_y) * 1000 / height`.
 pub fn parse_svg(svg: &str, codepoint: Option<char>) -> CoreResult<RawOutline> {
+    parse_svg_with_mode(svg, codepoint, SvgParseMode::StrictAsset)
+}
+
+/// Parse a generative-model SVG (such as StarVector-8B output) into a `1000 UPM` Y-up `RawOutline`,
+/// retaining all XML/URI security checks while supporting `width`/`height` viewBox inference,
+/// overlapping independent `<path>` elements, common attributes, and basic shape primitives.
+pub fn parse_generative_svg(svg: &str, codepoint: Option<char>) -> CoreResult<RawOutline> {
+    parse_svg_with_mode(svg, codepoint, SvgParseMode::Generative)
+}
+
+/// Parse an SVG document into a `1000 UPM` Y-up `RawOutline` under the requested [`SvgParseMode`].
+pub fn parse_svg_with_mode(
+    svg: &str,
+    codepoint: Option<char>,
+    mode: SvgParseMode,
+) -> CoreResult<RawOutline> {
     let mut parser = XmlSubsetParser::new(svg);
     parser.skip_ws();
     while parser.starts_with("<?") || parser.starts_with("<!--") {
@@ -155,33 +184,46 @@ pub fn parse_svg(svg: &str, codepoint: Option<char>) -> CoreResult<RawOutline> {
             "expected root <svg> element, got <{tag}>"
         )));
     }
-    validate_attrs(&tag, &attrs)?;
-    let vb_str = attrs
-        .get("viewBox")
-        .ok_or_else(|| CoreError::SvgParse("missing required viewBox attribute".into()))?;
-    let view_box = parse_view_box(vb_str)?;
-    let root_fill_rule = match attrs.get("fill-rule") {
+    validate_attrs(&tag, &attrs, mode)?;
+    let view_box = resolve_view_box(&attrs, mode)?;
+    let style_props = if mode == SvgParseMode::Generative {
+        attrs.get("style").map(|s| parse_style_props(s)).unwrap_or_default()
+    } else {
+        StyleProps::default()
+    };
+    let root_fill_rule = match style_props.fill_rule.as_deref().or_else(|| attrs.get("fill-rule").map(String::as_str)) {
         Some(v) => Some(parse_fill_rule(v)?),
         None => None,
     };
-    let root_fill = attrs.get("fill").map(String::as_str);
-    if let Some(f) = root_fill {
-        validate_fill_value(f)?;
+    let root_fill = style_props.fill.or_else(|| attrs.get("fill").cloned());
+    if mode == SvgParseMode::StrictAsset {
+        if let Some(f) = root_fill.as_deref() {
+            validate_fill_value(f)?;
+        }
     }
+    let root_stroke = style_props.stroke.or_else(|| attrs.get("stroke").cloned());
     let root_transform = match attrs.get("transform") {
         Some(v) => parse_transform(v)?,
         None => Affine::IDENTITY,
     };
 
     let mut state = CollectState {
+        mode,
         view_box,
         contours: Vec::new(),
         path_bboxes: Vec::new(),
         fill_rule: None,
     };
 
+    let root_inherited = InheritedSvgState {
+        transform: root_transform,
+        fill_rule: root_fill_rule,
+        fill: root_fill.as_deref(),
+        stroke: root_stroke.as_deref(),
+    };
+
     if !self_closing {
-        parser.parse_children("svg", root_transform, root_fill_rule, root_fill, &mut state, 1)?;
+        parser.parse_children("svg", root_inherited, &mut state, 1)?;
     }
 
     parser.skip_ws();
@@ -195,19 +237,122 @@ pub fn parse_svg(svg: &str, codepoint: Option<char>) -> CoreResult<RawOutline> {
         ));
     }
 
-    let fill_rule = state.fill_rule.or(root_fill_rule).unwrap_or(FillRule::NonZero);
+    let fill_rule = match mode {
+        SvgParseMode::Generative => FillRule::NonZero,
+        SvgParseMode::StrictAsset => state.fill_rule.or(root_fill_rule).unwrap_or(FillRule::NonZero),
+    };
     Ok(RawOutline::new(codepoint, state.contours, fill_rule, None))
 }
 
+#[derive(Clone, Copy)]
+struct InheritedSvgState<'a> {
+    transform: Affine,
+    fill_rule: Option<FillRule>,
+    fill: Option<&'a str>,
+    stroke: Option<&'a str>,
+}
+
 struct CollectState {
+    mode: SvgParseMode,
     view_box: ViewBox,
     contours: Vec<CubicContour>,
     path_bboxes: Vec<BBox>,
     fill_rule: Option<FillRule>,
 }
 
+#[derive(Default)]
+struct StyleProps {
+    fill: Option<String>,
+    fill_rule: Option<String>,
+    stroke: Option<String>,
+}
+
 fn bboxes_overlap(a: BBox, b: BBox) -> bool {
     a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y
+}
+
+fn normalize_path_winding_for_nonzero(
+    contours: Vec<CubicContour>,
+    fill_rule: FillRule,
+) -> Vec<CubicContour> {
+    struct ContourInfo {
+        contour: CubicContour,
+        area: f64,
+        bez: kurbo::BezPath,
+        bbox: BBox,
+        bbox_area: f64,
+        sample_pt: KPoint,
+    }
+
+    let infos: Vec<ContourInfo> = contours
+        .into_iter()
+        .filter_map(|contour| {
+            let area = contour.signed_area();
+            if !area.is_finite() || area.abs() <= MIN_CONTOUR_AREA {
+                return None;
+            }
+            let bbox = contour.bbox()?;
+            let seg = contour
+                .segments
+                .iter()
+                .find(|s| s.p0.distance(s.p3) > 1e-6)
+                .or_else(|| contour.segments.first())?;
+            let sample_pt = seg.eval(0.5).to_kurbo();
+            let bez = contour.to_bez_path();
+            Some(ContourInfo {
+                contour,
+                area,
+                bez,
+                bbox,
+                bbox_area: bbox.width().max(0.0) * bbox.height().max(0.0),
+                sample_pt,
+            })
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(infos.len());
+    for (i, info) in infos.iter().enumerate() {
+        let mut even_odd_depth = 0usize;
+        let mut other_winding = 0i32;
+        for (j, other) in infos.iter().enumerate() {
+            if i == j || other.bbox_area <= info.bbox_area {
+                continue;
+            }
+            let p = info.sample_pt;
+            if p.x < other.bbox.min_x - 1e-9
+                || p.x > other.bbox.max_x + 1e-9
+                || p.y < other.bbox.min_y - 1e-9
+                || p.y > other.bbox.max_y + 1e-9
+            {
+                continue;
+            }
+            let w = other.bez.winding(p);
+            match fill_rule {
+                FillRule::EvenOdd => {
+                    if (w & 1) != 0 {
+                        even_odd_depth += 1;
+                    }
+                }
+                FillRule::NonZero => {
+                    other_winding += w;
+                }
+            }
+        }
+        let is_hole = match fill_rule {
+            FillRule::EvenOdd => (even_odd_depth % 2) == 1,
+            FillRule::NonZero => {
+                other_winding != 0
+                    && ((info.area > 0.0 && other_winding < 0)
+                        || (info.area < 0.0 && other_winding > 0))
+            }
+        };
+        let mut c = info.contour.clone();
+        if (is_hole && info.area < 0.0) || (!is_hole && info.area > 0.0) {
+            c.reverse();
+        }
+        out.push(c);
+    }
+    out
 }
 
 struct XmlSubsetParser<'a> {
@@ -362,9 +507,7 @@ impl<'a> XmlSubsetParser<'a> {
     fn parse_children(
         &mut self,
         parent_tag: &str,
-        parent_transform: Affine,
-        parent_fill_rule: Option<FillRule>,
-        parent_fill: Option<&str>,
+        parent: InheritedSvgState<'_>,
         state: &mut CollectState,
         depth: usize,
     ) -> CoreResult<()> {
@@ -397,67 +540,126 @@ impl<'a> XmlSubsetParser<'a> {
             }
 
             let (tag, attrs, self_closing) = self.parse_open_tag()?;
-            validate_attrs(&tag, &attrs)?;
+            validate_attrs(&tag, &attrs, state.mode)?;
             let local_tf = match attrs.get("transform") {
                 Some(v) => parse_transform(v)?,
                 None => Affine::IDENTITY,
             };
-            let combined_tf = parent_transform * local_tf;
-            let local_rule = match attrs.get("fill-rule") {
+            let combined_tf = parent.transform * local_tf;
+            let style_props = if state.mode == SvgParseMode::Generative {
+                attrs.get("style").map(|s| parse_style_props(s)).unwrap_or_default()
+            } else {
+                StyleProps::default()
+            };
+            let local_rule = match style_props
+                .fill_rule
+                .as_deref()
+                .or_else(|| attrs.get("fill-rule").map(String::as_str))
+            {
                 Some(v) => Some(parse_fill_rule(v)?),
-                None => parent_fill_rule,
+                None => parent.fill_rule,
             };
-            let local_fill = match attrs.get("fill") {
+            let local_fill_owned = style_props.fill.or_else(|| attrs.get("fill").cloned());
+            let local_fill = match local_fill_owned.as_deref() {
                 Some(v) => {
-                    validate_fill_value(v)?;
-                    Some(v.as_str())
+                    if state.mode == SvgParseMode::StrictAsset {
+                        validate_fill_value(v)?;
+                    }
+                    Some(v)
                 }
-                None => parent_fill,
+                None => parent.fill,
             };
+            let local_stroke_owned = style_props.stroke.or_else(|| attrs.get("stroke").cloned());
+            let local_stroke = local_stroke_owned.as_deref().or(parent.stroke);
 
             match tag.as_str() {
                 "g" => {
                     if !self_closing {
-                        self.parse_children(
-                            "g",
-                            combined_tf,
-                            local_rule,
-                            local_fill,
-                            state,
-                            depth + 1,
-                        )?;
+                        let child_inherited = InheritedSvgState {
+                            transform: combined_tf,
+                            fill_rule: local_rule,
+                            fill: local_fill,
+                            stroke: local_stroke,
+                        };
+                        self.parse_children("g", child_inherited, state, depth + 1)?;
                     }
                 }
-                "path" => {
+                "path" | "rect" | "circle" | "ellipse" | "polygon" | "polyline" => {
+                    if tag != "path" && state.mode == SvgParseMode::StrictAsset {
+                        return Err(CoreError::SvgParse(format!(
+                            "unsupported SVG element <{tag}>"
+                        )));
+                    }
                     let rule = local_rule.unwrap_or(FillRule::NonZero);
-                    match state.fill_rule {
-                        Some(existing) if existing != rule => {
+                    let fill_is_none = local_fill
+                        .is_some_and(|f| f.trim().eq_ignore_ascii_case("none"));
+                    let stroke_is_visible = local_stroke
+                        .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"));
+                    if fill_is_none {
+                        if stroke_is_visible {
                             return Err(CoreError::SvgParse(
-                                "mixed fill-rule values across paths in one SVG are unsupported"
-                                    .into(),
+                                "stroked-only SVG element without fill is unsupported".into(),
                             ));
                         }
-                        None => state.fill_rule = Some(rule),
-                        _ => {}
-                    }
-                    let d = attrs.get("d").ok_or_else(|| {
-                        CoreError::SvgParse("<path> is missing required 'd' attribute".into())
-                    })?;
-                    let mut parsed = parse_path_data(d, combined_tf, state.view_box)?;
-                    if let Some(bb) = parsed.iter().filter_map(CubicContour::bbox).reduce(BBox::union)
-                    {
-                        if state.path_bboxes.iter().any(|&prev| bboxes_overlap(prev, bb)) {
-                            return Err(CoreError::SvgParse(
-                                "overlapping independent <path> elements cannot be merged into a single RawOutline without losing per-path fill semantics"
-                                    .into(),
-                            ));
+                        if !self_closing {
+                            self.skip_ws();
+                            self.parse_close_tag(&tag)?;
                         }
-                        state.path_bboxes.push(bb);
+                        continue;
                     }
-                    state.contours.append(&mut parsed);
+
+                    let mut parsed = match tag.as_str() {
+                        "path" => {
+                            let d = attrs.get("d").ok_or_else(|| {
+                                CoreError::SvgParse("<path> is missing required 'd' attribute".into())
+                            })?;
+                            parse_path_data(d, combined_tf, state.view_box)?
+                        }
+                        "rect" => parse_rect(&attrs, combined_tf, state.view_box)?,
+                        "circle" => parse_circle(&attrs, combined_tf, state.view_box)?,
+                        "ellipse" => parse_ellipse(&attrs, combined_tf, state.view_box)?,
+                        "polygon" | "polyline" => {
+                            parse_poly_element(&tag, &attrs, combined_tf, state.view_box)?
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    if !parsed.is_empty() {
+                        match state.mode {
+                            SvgParseMode::StrictAsset => {
+                                match state.fill_rule {
+                                    Some(existing) if existing != rule => {
+                                        return Err(CoreError::SvgParse(
+                                            "mixed fill-rule values across paths in one SVG are unsupported"
+                                                .into(),
+                                        ));
+                                    }
+                                    None => state.fill_rule = Some(rule),
+                                    _ => {}
+                                }
+                                if let Some(bb) =
+                                    parsed.iter().filter_map(CubicContour::bbox).reduce(BBox::union)
+                                {
+                                    if state.path_bboxes.iter().any(|&prev| bboxes_overlap(prev, bb))
+                                    {
+                                        return Err(CoreError::SvgParse(
+                                            "overlapping independent <path> elements cannot be merged into a single RawOutline without losing per-path fill semantics"
+                                                .into(),
+                                        ));
+                                    }
+                                    state.path_bboxes.push(bb);
+                                }
+                            }
+                            SvgParseMode::Generative => {
+                                parsed = normalize_path_winding_for_nonzero(parsed, rule);
+                                state.fill_rule = Some(FillRule::NonZero);
+                            }
+                        }
+                        state.contours.append(&mut parsed);
+                    }
                     if !self_closing {
                         self.skip_ws();
-                        self.parse_close_tag("path")?;
+                        self.parse_close_tag(&tag)?;
                     }
                 }
                 other => {
@@ -501,7 +703,11 @@ fn unescape_basic_xml(s: &str) -> CoreResult<String> {
     Ok(out)
 }
 
-fn validate_attrs(tag: &str, attrs: &HashMap<String, String>) -> CoreResult<()> {
+fn validate_attrs(
+    tag: &str,
+    attrs: &HashMap<String, String>,
+    mode: SvgParseMode,
+) -> CoreResult<()> {
     for (key, val) in attrs {
         if tag == "svg" && key == "xmlns" {
             if val.trim() != "http://www.w3.org/2000/svg" {
@@ -510,6 +716,24 @@ fn validate_attrs(tag: &str, attrs: &HashMap<String, String>) -> CoreResult<()> 
                 )));
             }
             continue;
+        }
+        if mode == SvgParseMode::Generative && tag == "svg" {
+            if key == "xmlns:xlink" {
+                if val.trim() != "http://www.w3.org/1999/xlink" {
+                    return Err(CoreError::SvgParse(format!(
+                        "unsupported SVG xmlns:xlink '{val}'"
+                    )));
+                }
+                continue;
+            }
+            if key == "xmlns:svg" {
+                if val.trim() != "http://www.w3.org/2000/svg" {
+                    return Err(CoreError::SvgParse(format!(
+                        "unsupported SVG xmlns:svg '{val}'"
+                    )));
+                }
+                continue;
+            }
         }
         let lower = val.to_ascii_lowercase();
         if lower.contains("url(")
@@ -527,30 +751,381 @@ fn validate_attrs(tag: &str, attrs: &HashMap<String, String>) -> CoreResult<()> 
                 "reference attribute '{key}' is forbidden"
             )));
         }
-        let allowed = match tag {
-            "svg" => matches!(
-                key.as_str(),
-                "xmlns" | "viewBox" | "width" | "height" | "fill" | "fill-rule" | "transform" | "id" | "version" | "stroke"
-            ),
-            "g" => matches!(key.as_str(), "fill" | "fill-rule" | "transform" | "id" | "stroke"),
-            "path" => matches!(
-                key.as_str(),
-                "d" | "fill" | "fill-rule" | "transform" | "id" | "stroke"
-            ),
-            _ => false,
+        let allowed = match mode {
+            SvgParseMode::StrictAsset => match tag {
+                "svg" => matches!(
+                    key.as_str(),
+                    "xmlns" | "viewBox" | "width" | "height" | "fill" | "fill-rule" | "transform" | "id" | "version" | "stroke"
+                ),
+                "g" => matches!(key.as_str(), "fill" | "fill-rule" | "transform" | "id" | "stroke"),
+                "path" => matches!(
+                    key.as_str(),
+                    "d" | "fill" | "fill-rule" | "transform" | "id" | "stroke"
+                ),
+                _ => false,
+            },
+            SvgParseMode::Generative => {
+                let is_common = matches!(
+                    key.as_str(),
+                    "fill"
+                        | "fill-rule"
+                        | "fill-opacity"
+                        | "opacity"
+                        | "stroke"
+                        | "stroke-width"
+                        | "stroke-linecap"
+                        | "stroke-linejoin"
+                        | "stroke-miterlimit"
+                        | "stroke-opacity"
+                        | "transform"
+                        | "style"
+                        | "class"
+                        | "id"
+                ) || key.starts_with("data-");
+                let is_tag_specific = match tag {
+                    "svg" => matches!(
+                        key.as_str(),
+                        "xmlns"
+                            | "xmlns:xlink"
+                            | "xmlns:svg"
+                            | "viewBox"
+                            | "width"
+                            | "height"
+                            | "x"
+                            | "y"
+                            | "version"
+                            | "preserveAspectRatio"
+                            | "xml:space"
+                            | "enable-background"
+                            | "overflow"
+                    ),
+                    "g" => true,
+                    "path" => key == "d",
+                    "rect" => matches!(key.as_str(), "x" | "y" | "width" | "height" | "rx" | "ry"),
+                    "circle" => matches!(key.as_str(), "cx" | "cy" | "r"),
+                    "ellipse" => matches!(key.as_str(), "cx" | "cy" | "rx" | "ry"),
+                    "polygon" | "polyline" => key == "points",
+                    _ => false,
+                };
+                is_common || is_tag_specific
+            }
         };
         if !allowed {
             return Err(CoreError::SvgParse(format!(
                 "unsupported attribute '{key}' on <{tag}>"
             )));
         }
-        if key == "stroke" && !val.trim().eq_ignore_ascii_case("none") {
+        if mode == SvgParseMode::StrictAsset
+            && key == "stroke"
+            && !val.trim().eq_ignore_ascii_case("none")
+        {
             return Err(CoreError::SvgParse(format!(
                 "stroked SVG paths are unsupported (stroke='{val}')"
             )));
         }
     }
     Ok(())
+}
+
+fn parse_style_props(style: &str) -> StyleProps {
+    let mut props = StyleProps::default();
+    for decl in style.split(';') {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "fill" => props.fill = Some(val.to_string()),
+            "fill-rule" => props.fill_rule = Some(val.to_string()),
+            "stroke" => props.stroke = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    props
+}
+
+fn resolve_view_box(attrs: &HashMap<String, String>, mode: SvgParseMode) -> CoreResult<ViewBox> {
+    if let Some(vb_str) = attrs.get("viewBox") {
+        return parse_view_box(vb_str);
+    }
+    if mode == SvgParseMode::Generative {
+        if let (Some(w_str), Some(h_str)) = (attrs.get("width"), attrs.get("height")) {
+            let width = parse_positive_length(w_str, "width")?;
+            let height = parse_positive_length(h_str, "height")?;
+            return Ok(ViewBox {
+                min_x: 0.0,
+                min_y: 0.0,
+                width,
+                height,
+            });
+        }
+    }
+    Err(CoreError::SvgParse("missing required viewBox attribute".into()))
+}
+
+fn parse_positive_length(s: &str, name: &str) -> CoreResult<f64> {
+    let trimmed = s.trim();
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    let val: f64 = numeric
+        .parse()
+        .map_err(|e| CoreError::SvgParse(format!("invalid SVG {name} '{s}': {e}")))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(CoreError::SvgParse(format!(
+            "SVG {name} must be finite and positive, got '{s}'"
+        )));
+    }
+    Ok(val)
+}
+
+fn map_seg(
+    vb: ViewBox,
+    affine: Affine,
+    p0: KPoint,
+    p1: KPoint,
+    p2: KPoint,
+    p3: KPoint,
+) -> CoreResult<CubicSegment> {
+    Ok(CubicSegment::new(
+        vb.map_point(affine * p0)?,
+        vb.map_point(affine * p1)?,
+        vb.map_point(affine * p2)?,
+        vb.map_point(affine * p3)?,
+    ))
+}
+
+fn parse_attr_f64_opt(
+    attrs: &HashMap<String, String>,
+    name: &str,
+    default: f64,
+) -> CoreResult<f64> {
+    match attrs.get(name) {
+        Some(v) => {
+            let trimmed = v.trim();
+            let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+            let val: f64 = numeric.parse().map_err(|e| {
+                CoreError::SvgParse(format!("invalid numeric attribute {name}='{v}': {e}"))
+            })?;
+            if !val.is_finite() {
+                return Err(CoreError::SvgParse(format!(
+                    "non-finite numeric attribute {name}='{v}'"
+                )));
+            }
+            Ok(val)
+        }
+        None => Ok(default),
+    }
+}
+
+fn parse_attr_f64_req(attrs: &HashMap<String, String>, name: &str) -> CoreResult<f64> {
+    if !attrs.contains_key(name) {
+        return Err(CoreError::SvgParse(format!(
+            "missing required attribute '{name}'"
+        )));
+    }
+    parse_attr_f64_opt(attrs, name, 0.0)
+}
+
+fn parse_rect(
+    attrs: &HashMap<String, String>,
+    affine: Affine,
+    vb: ViewBox,
+) -> CoreResult<Vec<CubicContour>> {
+    let x = parse_attr_f64_opt(attrs, "x", 0.0)?;
+    let y = parse_attr_f64_opt(attrs, "y", 0.0)?;
+    let w = parse_attr_f64_req(attrs, "width")?;
+    let h = parse_attr_f64_req(attrs, "height")?;
+    if w < 0.0 || h < 0.0 {
+        return Err(CoreError::SvgParse(
+            "<rect> width and height must be non-negative".into(),
+        ));
+    }
+    if w == 0.0 || h == 0.0 {
+        return Ok(Vec::new());
+    }
+    let rx_opt = attrs.get("rx").map(|_| parse_attr_f64_req(attrs, "rx")).transpose()?;
+    let ry_opt = attrs.get("ry").map(|_| parse_attr_f64_req(attrs, "ry")).transpose()?;
+    let (mut rx, mut ry) = match (rx_opt, ry_opt) {
+        (Some(rx), Some(ry)) => (rx, ry),
+        (Some(rx), None) => (rx, rx),
+        (None, Some(ry)) => (ry, ry),
+        (None, None) => (0.0, 0.0),
+    };
+    if rx < 0.0 || ry < 0.0 {
+        return Err(CoreError::SvgParse(
+            "<rect> rx and ry must be non-negative".into(),
+        ));
+    }
+    rx = rx.min(w * 0.5);
+    ry = ry.min(h * 0.5);
+
+    let line = |a: KPoint, b: KPoint| -> CoreResult<CubicSegment> {
+        let seg = CubicSegment::from_line(Point::from(a), Point::from(b));
+        map_seg(vb, affine, seg.p0.to_kurbo(), seg.p1.to_kurbo(), seg.p2.to_kurbo(), seg.p3.to_kurbo())
+    };
+
+    let segs = if rx == 0.0 || ry == 0.0 {
+        let p0 = KPoint::new(x, y);
+        let p1 = KPoint::new(x + w, y);
+        let p2 = KPoint::new(x + w, y + h);
+        let p3 = KPoint::new(x, y + h);
+        vec![line(p0, p1)?, line(p1, p2)?, line(p2, p3)?, line(p3, p0)?]
+    } else {
+        let kx = rx * BEZIER_KAPPA;
+        let ky = ry * BEZIER_KAPPA;
+        vec![
+            line(KPoint::new(x + rx, y), KPoint::new(x + w - rx, y))?,
+            map_seg(
+                vb,
+                affine,
+                KPoint::new(x + w - rx, y),
+                KPoint::new(x + w - rx + kx, y),
+                KPoint::new(x + w, y + ry - ky),
+                KPoint::new(x + w, y + ry),
+            )?,
+            line(KPoint::new(x + w, y + ry), KPoint::new(x + w, y + h - ry))?,
+            map_seg(
+                vb,
+                affine,
+                KPoint::new(x + w, y + h - ry),
+                KPoint::new(x + w, y + h - ry + ky),
+                KPoint::new(x + w - rx + kx, y + h),
+                KPoint::new(x + w - rx, y + h),
+            )?,
+            line(KPoint::new(x + w - rx, y + h), KPoint::new(x + rx, y + h))?,
+            map_seg(
+                vb,
+                affine,
+                KPoint::new(x + rx, y + h),
+                KPoint::new(x + rx - kx, y + h),
+                KPoint::new(x, y + h - ry + ky),
+                KPoint::new(x, y + h - ry),
+            )?,
+            line(KPoint::new(x, y + h - ry), KPoint::new(x, y + ry))?,
+            map_seg(
+                vb,
+                affine,
+                KPoint::new(x, y + ry),
+                KPoint::new(x, y + ry - ky),
+                KPoint::new(x + rx - kx, y),
+                KPoint::new(x + rx, y),
+            )?,
+        ]
+    };
+    Ok(vec![CubicContour::new(segs)])
+}
+
+fn ellipse_contour(
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    affine: Affine,
+    vb: ViewBox,
+) -> CoreResult<Vec<CubicContour>> {
+    if rx == 0.0 || ry == 0.0 {
+        return Ok(Vec::new());
+    }
+    let kx = rx * BEZIER_KAPPA;
+    let ky = ry * BEZIER_KAPPA;
+    let top = KPoint::new(cx, cy - ry);
+    let right = KPoint::new(cx + rx, cy);
+    let bottom = KPoint::new(cx, cy + ry);
+    let left = KPoint::new(cx - rx, cy);
+    let segs = vec![
+        map_seg(vb, affine, top, KPoint::new(cx + kx, cy - ry), KPoint::new(cx + rx, cy - ky), right)?,
+        map_seg(vb, affine, right, KPoint::new(cx + rx, cy + ky), KPoint::new(cx + kx, cy + ry), bottom)?,
+        map_seg(vb, affine, bottom, KPoint::new(cx - kx, cy + ry), KPoint::new(cx - rx, cy + ky), left)?,
+        map_seg(vb, affine, left, KPoint::new(cx - rx, cy - ky), KPoint::new(cx - kx, cy - ry), top)?,
+    ];
+    Ok(vec![CubicContour::new(segs)])
+}
+
+fn parse_circle(
+    attrs: &HashMap<String, String>,
+    affine: Affine,
+    vb: ViewBox,
+) -> CoreResult<Vec<CubicContour>> {
+    let cx = parse_attr_f64_opt(attrs, "cx", 0.0)?;
+    let cy = parse_attr_f64_opt(attrs, "cy", 0.0)?;
+    let r = parse_attr_f64_req(attrs, "r")?;
+    if r < 0.0 {
+        return Err(CoreError::SvgParse("<circle> radius must be non-negative".into()));
+    }
+    ellipse_contour(cx, cy, r, r, affine, vb)
+}
+
+fn parse_ellipse(
+    attrs: &HashMap<String, String>,
+    affine: Affine,
+    vb: ViewBox,
+) -> CoreResult<Vec<CubicContour>> {
+    let cx = parse_attr_f64_opt(attrs, "cx", 0.0)?;
+    let cy = parse_attr_f64_opt(attrs, "cy", 0.0)?;
+    let rx = parse_attr_f64_req(attrs, "rx")?;
+    let ry = parse_attr_f64_req(attrs, "ry")?;
+    if rx < 0.0 || ry < 0.0 {
+        return Err(CoreError::SvgParse(
+            "<ellipse> rx and ry must be non-negative".into(),
+        ));
+    }
+    ellipse_contour(cx, cy, rx, ry, affine, vb)
+}
+
+fn parse_poly_element(
+    tag: &str,
+    attrs: &HashMap<String, String>,
+    affine: Affine,
+    vb: ViewBox,
+) -> CoreResult<Vec<CubicContour>> {
+    let pts_str = attrs.get("points").ok_or_else(|| {
+        CoreError::SvgParse(format!("<{tag}> is missing required 'points' attribute"))
+    })?;
+    let mut sc = NumScanner::new(pts_str);
+    let mut pts = Vec::new();
+    while let Some(x) = sc.next_number()? {
+        let y = sc.next_number()?.ok_or_else(|| {
+            CoreError::SvgParse(format!("<{tag}> has odd number of coordinates in 'points'"))
+        })?;
+        pts.push(KPoint::new(x, y));
+    }
+    if pts.len() < 3 {
+        return Ok(Vec::new());
+    }
+    let mut segs = Vec::with_capacity(pts.len());
+    for win in pts.windows(2) {
+        if win[0].distance(win[1]) > 1e-6 {
+            let line = CubicSegment::from_line(Point::from(win[0]), Point::from(win[1]));
+            segs.push(map_seg(
+                vb,
+                affine,
+                line.p0.to_kurbo(),
+                line.p1.to_kurbo(),
+                line.p2.to_kurbo(),
+                line.p3.to_kurbo(),
+            )?);
+        }
+    }
+    let last = pts[pts.len() - 1];
+    let first = pts[0];
+    if last.distance(first) > 1e-6 {
+        let line = CubicSegment::from_line(Point::from(last), Point::from(first));
+        segs.push(map_seg(
+            vb,
+            affine,
+            line.p0.to_kurbo(),
+            line.p1.to_kurbo(),
+            line.p2.to_kurbo(),
+            line.p3.to_kurbo(),
+        )?);
+    }
+    if segs.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![CubicContour::new(segs)])
 }
 
 fn validate_fill_value(val: &str) -> CoreResult<()> {
