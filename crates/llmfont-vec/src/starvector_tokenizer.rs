@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use llmfont_mlx::SafetensorsAsset;
+use llmfont_mlx::TensorSource;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VecError, VecResult};
@@ -476,7 +476,7 @@ impl StarVectorTokenizer {
 pub fn validate_starvector_contract(
     config: &StarVectorModelConfig,
     tokenizer: &StarVectorTokenizer,
-    asset: &SafetensorsAsset,
+    source: &dyn TensorSource,
 ) -> VecResult<()> {
     config.validate()?;
     if tokenizer.base_vocab_size() != config.vocab_size {
@@ -510,8 +510,8 @@ pub fn validate_starvector_contract(
         }
     }
 
-    let embed_meta = asset.tensor_meta(EMBED_TOKENS_KEY).ok_or_else(|| {
-        VecError::ModelLoad(format!("missing tensor {EMBED_TOKENS_KEY:?}"))
+    let embed_meta = source.tensor_info(EMBED_TOKENS_KEY).map_err(|e| {
+        VecError::ModelLoad(format!("missing tensor {EMBED_TOKENS_KEY:?}: {e}"))
     })?;
     if embed_meta.shape != vec![expected_rows, config.hidden_size] {
         return Err(VecError::ModelLoad(format!(
@@ -521,9 +521,9 @@ pub fn validate_starvector_contract(
     }
 
     let check_shape = |key: &str, expected: Vec<usize>| -> VecResult<()> {
-        let meta = asset
-            .tensor_meta(key)
-            .ok_or_else(|| VecError::ModelLoad(format!("missing required tensor {key:?}")))?;
+        let meta = source
+            .tensor_info(key)
+            .map_err(|e| VecError::ModelLoad(format!("missing required tensor {key:?}: {e}")))?;
         if meta.shape != expected {
             return Err(VecError::ModelLoad(format!(
                 "tensor {key:?} shape {:?} != expected {expected:?}",

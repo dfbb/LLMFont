@@ -76,7 +76,6 @@ fn raster96_bridge_produces_valid_canonical_glyph_with_noncommercial_provenance(
         0,
         &GeometricConfig::default(),
         &CleanupConfig::default(),
-        None,
     )
     .expect("vectorize 96x96 bitmap");
     glyph.validate().unwrap();

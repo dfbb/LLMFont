@@ -2,8 +2,7 @@
 //! style-calibrated `BrushFallback`, and Tier-2 DAG-clean repair directives.
 //!
 //! Note on crate DAG: `llmfont-gen` is Tier 2 and must not depend on Tier 3 `llmfont-qa`.
-//! `llmfont-cli` (Tier 4) bridges `llmfont_qa::RepairAction` into `RepairDirective` /
-//! `FlowRepairEngine` directly.
+//! `RepairDirective` is shared via `llmfont_core::RepairDirective`.
 
 use llmfont_core::{
     CanonicalGlyph, CubicContour, CubicSegment, FillRule, GlyphProvenance, Point, RawOutline,
@@ -11,7 +10,6 @@ use llmfont_core::{
 };
 use llmfont_kage::{render_brush_fallback, BrushProfile, ComponentNode, PlacementBox, StructuralSkeleton};
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{GenError, GenResult};
 use crate::flow::SamplingConfig;
@@ -21,24 +19,7 @@ use crate::compress::CompressionConfig;
 
 const KAGE_TO_UPM: f64 = 5.0; // 1000.0 / 200.0
 
-/// Tier-2 repair directive mirroring `llmfont_qa::RepairAction` without a reverse Tier-3 edge.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum RepairDirective {
-    Resample {
-        round: u8,
-        seed_offset: u64,
-        guidance_scale_delta: f32,
-        reinforce_content_refs: bool,
-        alternate_style_ref: bool,
-    },
-    Reassemble {
-        round: u8,
-        component_ids: Vec<String>,
-    },
-    BrushFallback {
-        round: u8,
-    },
-}
+pub use llmfont_core::RepairDirective;
 
 /// Apply controlled resampling parameters (seed offset, CFG delta, style rotation, and
 /// KAGE/`kangxi-1716` content-ref reinforcement) deterministically.

@@ -13,6 +13,7 @@ mod ops;
 mod optim;
 mod pickle;
 mod safetensors_io;
+mod tensor_source;
 
 pub use array::{async_eval_all, eval_all, Array};
 pub use autograd::{value_and_grad, vjp};
@@ -34,6 +35,7 @@ pub use pickle::{
     TensorDescriptor,
 };
 pub use safetensors_io::{
-    compute_asset_hash, write_safetensors_atomic, CacheResult, SafetensorsAsset, SafetensorsCache,
-    SafetensorsTensorWrite,
+    compute_asset_hash, write_safetensors_atomic, CacheResult, CachedSafetensorsStatus,
+    SafetensorsAsset, SafetensorsCache, SafetensorsTensorWrite,
 };
+pub use tensor_source::{InMemoryTensorSource, TensorSource};

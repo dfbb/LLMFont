@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache::atomic_write_bytes;
 use crate::cli::BenchmarkArgs;
 use crate::error::{CliError, CliResult};
+use crate::session::WorkspaceSession;
 
 /// The five mandatory held-out calligraphy styles evaluated by `llmfont benchmark`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -111,9 +112,7 @@ impl BenchmarkThresholds {
             }
         }
         if self.max_routine_strokes == 0 || self.max_routine_segments == 0 {
-            return Err(CliError::Input(
-                "complexity ceilings must be > 0".into(),
-            ));
+            return Err(CliError::Input("complexity ceilings must be > 0".into()));
         }
         Ok(())
     }
@@ -233,7 +232,8 @@ pub fn discover_five_style_splits(
         let chars: Vec<char> = match style {
             CalligraphyStyle::Songti => {
                 let kangxi_root = tests_root.join(style.dataset_rel_path());
-                let disc = discover_kangxi_benchmark_pairs(&kangxi_root, &VecBenchmarkConfig::default())?;
+                let disc =
+                    discover_kangxi_benchmark_pairs(&kangxi_root, &VecBenchmarkConfig::default())?;
                 disc.pairs.into_iter().map(|p| p.codepoint).collect()
             }
             _ => {
@@ -540,23 +540,25 @@ pub fn run_benchmark_suite_with_vae_train(
     Ok(report)
 }
 
-/// CLI entrypoint for `llmfont benchmark`: strictly uses real prepared models,
-/// real dual-path `StarVector-8B` vectorization when available, real 5-style held-out
-/// ground-truth references, real Stage 1 codec telemetry, and real `vae_train_chars` leakage checks.
+/// CLI entrypoint for `llmfont benchmark`: uses unified `MissingGlyphSynthesizer` (with
+/// promoted `512`/`1024` extended VAE support), `SampleGlyphExtractor`, `load_noto_sc_faces`,
+/// real 5-style held-out ground-truth references, Stage 1 codec telemetry, and leakage checks.
 pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
     use llmfont_core::KangxiSvgIndex;
     use llmfont_gen::{
-        assemble_content_references, compress_outline_for_vae, encode_outline,
-        load_kangxi_excluded_codepoints, retrieve_style_references, CodecConfig,
-        CompressionConfig, CompressionOutcome, ContentRefProviders, FlowConfig, FlowVecFontRefXl,
-        FvfVaeConfig, GenerationRequest, SamplingConfig, StyleReferenceCandidate,
+        compress_outline_for_vae, encode_outline, load_kangxi_excluded_codepoints,
+        load_noto_sc_faces, CodecConfig, CompressionConfig, CompressionOutcome,
+        ContentRefProviders, MissingGlyphSynthesizer, SamplingConfig,
+        SynthesizerConditioning,
     };
-    use llmfont_img::preprocess_file;
+    use llmfont_img::{preprocess_file, score_sample, QualityWeights, RankedSample};
     use llmfont_kage::{extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex, KageStyle};
-    use llmfont_mlx::SafetensorsAsset;
     use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
     use llmfont_qa::{audit_glyph, GlyphAuditDisposition, QualityGateConfig, StyleStats};
-    use llmfont_vec::{StarVectorGenConfig, StarVectorModel, StarVectorVectorizer};
+    use llmfont_vec::{
+        HybridPolicyConfig, SampleExtractionOutcome, SampleGlyphExtractor, StarVectorGenConfig,
+        StarVectorModel, StarVectorProvider, StarVectorVectorizer, VectorizeConfig, VectorizeMode,
+    };
 
     let thresholds = if let Some(tp) = &args.thresholds {
         let raw = fs::read_to_string(tp)?;
@@ -572,7 +574,10 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
         entries
             .into_iter()
             .filter_map(|s| {
-                let h = s.strip_prefix("U+").or_else(|| s.strip_prefix("u+")).unwrap_or(&s);
+                let h = s
+                    .strip_prefix("U+")
+                    .or_else(|| s.strip_prefix("u+"))
+                    .unwrap_or(&s);
                 u32::from_str_radix(h, 16).ok().and_then(char::from_u32)
             })
             .collect()
@@ -580,15 +585,9 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
         Vec::new()
     };
 
-    #[cfg(feature = "fontdiffuser")]
-    if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
-        eprintln!("{}", llmfont_gen::fontdiffuser::FONTDIFFUSER_LICENSE_NOTICE);
-    }
-
     let splits = discover_five_style_splits(&args.tests_dir, args.seed, args.n_style, args.n_eval)?;
     let kangxi_root = args.tests_dir.join("kangxi-1716");
 
-    // P-37: load real StarVector-8B backend when provided for dual-path vectorization benchmark.
     let vec_report = if args.skip_vectorization || !kangxi_root.is_dir() {
         None
     } else {
@@ -608,68 +607,38 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
         }
     };
 
-    // P-35: never emit fabricated baseline rectangle metrics in production `run_benchmark`.
-    let gw_path = args.glyphwiki_index.as_deref().ok_or_else(|| {
-        CliError::AssetVerification {
+    let gw_path = args
+        .glyphwiki_index
+        .as_deref()
+        .ok_or_else(|| CliError::AssetVerification {
             asset: "glyphwiki:gbk-closure".into(),
             reason: "real 5-style benchmark requires --glyphwiki-index <gbk-closure.kidx>".into(),
-        }
-    })?;
+        })?;
     let gw_index = GlyphWikiIndex::load_from_path(gw_path)?;
 
-    #[cfg(feature = "fontdiffuser")]
-    let fd_opt = if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
-        let fd_dir = args.fontdiffuser_dir.as_deref().ok_or_else(|| {
-            CliError::AssetVerification {
-                asset: "model:fontdiffuser".into(),
-                reason: "pass --fontdiffuser-dir with --generator fontdiffuser".into(),
-            }
-        })?;
-        Some(llmfont_gen::fontdiffuser::FontDiffuser::from_checkpoint_dir(fd_dir)?)
-    } else {
-        None
-    };
-
-    #[cfg(feature = "fontdiffuser")]
-    let need_fvf = fd_opt.is_none();
-    #[cfg(not(feature = "fontdiffuser"))]
-    let need_fvf = true;
-
-    let fvf_opt = if need_fvf {
-        let fvf_path = args.flowvecfont_ckpt.as_deref().ok_or_else(|| {
-            CliError::AssetVerification {
-                asset: "model:flowvecfont-ref-xl".into(),
-                reason: "real 5-style benchmark requires --flowvecfont-ckpt <model.safetensors>".into(),
-            }
-        })?;
-        let asset = SafetensorsAsset::open(fvf_path)?;
-        Some(FlowVecFontRefXl::from_safetensors(
-            &asset,
-            FvfVaeConfig::default_256(),
-            FlowConfig::default_ref_xl(),
-            CodecConfig::default(),
-            CleanupConfig::default(),
-        )?)
-    } else {
-        None
-    };
+    let cleanup_cfg = CleanupConfig::default();
+    let synth: Box<dyn MissingGlyphSynthesizer> = load_benchmark_synthesizer(args, cleanup_cfg)?;
 
     let kangxi_index = KangxiSvgIndex::from_dataset_root(&kangxi_root).ok();
     let kangxi_excluded_base = load_kangxi_excluded_codepoints(&kangxi_root).unwrap_or_default();
-    let (noto_serif, noto_sans) = args
+    let noto_faces = args
         .noto_dir
         .as_deref()
-        .map(load_noto_faces_from_dir)
-        .unwrap_or((None, None));
+        .map(load_noto_sc_faces)
+        .unwrap_or_default();
 
-    let pre_cfg = llmfont_img::PreprocessConfig::default();
-    let cleanup_cfg = CleanupConfig::default();
-    let geo = GeometricVectorizer::default();
-    let vec_cfg = llmfont_vec::VectorizeConfig::default();
-    let codec_cfg = CodecConfig::default();
-    let comp_cfg = CompressionConfig::default();
-    let limits = ExpansionLimits::default();
-    let qa_cfg = QualityGateConfig::default();
+    let extractor = SampleGlyphExtractor::new(
+        VectorizeConfig {
+            mode: VectorizeMode::Geometric,
+            ..VectorizeConfig::default()
+        },
+        HybridPolicyConfig::default(),
+        StarVectorProvider::Disabled,
+    )?;
+    let codec_cfg = CodecConfig {
+        max_len: synth.active_max_len().max(256),
+        ..CodecConfig::default()
+    };
 
     struct LiveBenchEval<'a> {
         tests_root: &'a Path,
@@ -678,30 +647,32 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
         kangxi_excluded_base: &'a BTreeSet<char>,
         noto_serif: Option<&'a llmfont_core::ReadOnlyFont>,
         noto_sans: Option<&'a llmfont_core::ReadOnlyFont>,
-        fvf: Option<&'a FlowVecFontRefXl>,
-        #[cfg(feature = "fontdiffuser")]
-        fd: Option<&'a llmfont_gen::fontdiffuser::FontDiffuser>,
+        synth: Box<dyn MissingGlyphSynthesizer>,
+        extractor: SampleGlyphExtractor,
         seed: u64,
-        pre_cfg: &'a llmfont_img::PreprocessConfig,
-        cleanup_cfg: &'a CleanupConfig,
-        geo: &'a GeometricVectorizer,
-        vec_cfg: &'a llmfont_vec::VectorizeConfig,
-        codec_cfg: &'a CodecConfig,
-        comp_cfg: &'a CompressionConfig,
+        pre_cfg: llmfont_img::PreprocessConfig,
+        weights: QualityWeights,
+        cleanup_cfg: CleanupConfig,
+        codec_cfg: CodecConfig,
+        comp_cfg: CompressionConfig,
         limits: ExpansionLimits,
-        qa_cfg: &'a QualityGateConfig,
+        qa_cfg: QualityGateConfig,
     }
 
     impl LiveBenchEval<'_> {
-        fn load_real_glyph(&self, style: CalligraphyStyle, ch: char) -> CliResult<CanonicalGlyph> {
+        fn load_real_glyph(
+            &mut self,
+            style: CalligraphyStyle,
+            ch: char,
+        ) -> CliResult<CanonicalGlyph> {
             let rel = style.dataset_rel_path();
             if style == CalligraphyStyle::Songti {
-                let k_idx = self.kangxi_index.ok_or_else(|| {
-                    CliError::AssetVerification {
+                let k_idx = self
+                    .kangxi_index
+                    .ok_or_else(|| CliError::AssetVerification {
                         asset: "kangxi-1716".into(),
                         reason: "missing kangxi-1716 dataset".into(),
-                    }
-                })?;
+                    })?;
                 let raw = k_idx.load_svg(ch)?;
                 return Ok(cleanup_outline(
                     &raw,
@@ -710,7 +681,7 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
                         rank: 0,
                     },
                     MetricsPolicy::HanCentered1000,
-                    self.cleanup_cfg,
+                    &self.cleanup_cfg,
                 )?);
             }
             let (ds, name) = rel
@@ -720,44 +691,65 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
             let entry = entries
                 .into_iter()
                 .find(|d| d.character == ch)
-                .ok_or_else(|| CliError::Input(format!("missing image for U+{:04X}", ch as u32)))?;
-            let norm = preprocess_file(&entry.path, self.pre_cfg)?;
-            let vr = llmfont_vec::vectorize_with_backend(
-                &norm,
-                ch,
-                entry.source_id,
-                0,
-                self.geo,
-                self.vec_cfg,
-            )?;
-            Ok(vr.glyph)
+                .ok_or_else(|| {
+                    CliError::Input(format!("missing image for U+{:04X}", ch as u32))
+                })?;
+            let norm = preprocess_file(&entry.path, &self.pre_cfg)?;
+            let score = score_sample(&norm, &self.weights);
+            let ranked = RankedSample {
+                source_id: entry.source_id,
+                character: ch,
+                path: Some(entry.path),
+                rank: 0,
+                pinned_primary: false,
+                score,
+                normalized: norm,
+            };
+            match self.extractor.extract(ch, &[ranked])? {
+                SampleExtractionOutcome::Accepted(sample) => Ok(sample.glyph),
+                SampleExtractionOutcome::FallbackToMissing { failures, .. } => {
+                    let detail = failures
+                        .iter()
+                        .map(|f| format!("{}: {}", f.source_id, f.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Err(CliError::Input(format!(
+                        "failed extracting reference glyph U+{:04X}: {detail}",
+                        ch as u32
+                    )))
+                }
+            }
         }
     }
 
     impl BenchmarkEvaluator for LiveBenchEval<'_> {
         fn evaluate_char(&mut self, input: &BenchmarkEvalInput) -> CliResult<BenchmarkEvalOutput> {
             let reference = self.load_real_glyph(input.style, input.codepoint)?;
-            let raw_enc = encode_outline(&reference.to_raw_outline(), self.codec_cfg)?;
-            let compressed_token_len = match compress_outline_for_vae(&reference.to_raw_outline(), self.codec_cfg, self.comp_cfg)? {
-                CompressionOutcome::Compressed { compressed_tokens, .. } => Some(compressed_tokens),
+            let raw_enc = encode_outline(&reference.to_raw_outline(), &self.codec_cfg)?;
+            let compressed_token_len = match compress_outline_for_vae(
+                &reference.to_raw_outline(),
+                &self.codec_cfg,
+                &self.comp_cfg,
+            )? {
+                CompressionOutcome::Compressed {
+                    compressed_tokens, ..
+                } => Some(compressed_tokens),
                 CompressionOutcome::NeedsExtendedVaeOrFallback { .. } => None,
             };
 
-            let mut style_cands = Vec::new();
+            let mut style_pool = Vec::new();
+            let mut style_skels = Vec::new();
             for &sc in &input.style_chars {
                 if let (Ok(g), Ok(sk)) = (
                     self.load_real_glyph(input.style, sc),
                     extract_skeleton(self.gw_index, sc, GlyphStandard::Gb, self.limits),
                 ) {
-                    style_cands.push(StyleReferenceCandidate {
-                        codepoint: sc,
-                        skeleton: sk,
-                        glyph: g,
-                    });
+                    style_pool.push(g);
+                    style_skels.push(sk);
                 }
             }
-            let target_skel = extract_skeleton(self.gw_index, input.codepoint, GlyphStandard::Gb, self.limits)?;
-            let style_refs = retrieve_style_references(&target_skel, input.codepoint, &style_cands)?;
+            let target_skel =
+                extract_skeleton(self.gw_index, input.codepoint, GlyphStandard::Gb, self.limits)?;
 
             let mut excluded = self.kangxi_excluded_base.clone();
             for &ex in &input.excluded_content_refs {
@@ -773,64 +765,38 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
                 kage_style: KageStyle::Mincho,
                 kage_limits: self.limits,
             };
-            let content_refs = assemble_content_references(input.codepoint, &providers)?;
 
-            let cand_res = if let Some(fvf) = self.fvf {
-                fvf.generate(&GenerationRequest {
-                    codepoint: input.codepoint,
-                    style_refs: &style_refs,
-                    content_refs: &content_refs,
-                    sampling: SamplingConfig {
-                        seed: self.seed,
-                        ..SamplingConfig::default()
-                    },
-                    repair_round: 0,
-                    compression: *self.comp_cfg,
-                })
-                .map(|o| o.glyph)
-            } else {
-                #[cfg(feature = "fontdiffuser")]
-                {
-                    let fd = self.fd.expect("fontdiffuser loaded");
-                    let content_bm = llmfont_core::rasterize_outline(
-                        &content_refs.slots[0].outline,
-                        &llmfont_core::RasterOptions::new(96, 96),
-                    )?;
-                    let style_bm = llmfont_core::rasterize_glyph(
-                        &style_refs[0].glyph,
-                        &llmfont_core::RasterOptions::new(96, 96),
-                    )?;
-                    let mut hook = |bm: &GrayBitmap, cp: char, cfg: &llmfont_vec::GeometricConfig| {
-                        crate::build::vectorize_fontdiffuser_raster96(bm, cp, cfg)
-                    };
-                    fd.generate_glyph(
-                        input.codepoint,
-                        &content_bm,
-                        &style_bm,
-                        &llmfont_gen::fontdiffuser::FontDiffuserSamplingConfig {
-                            seed: self.seed,
-                            ..llmfont_gen::fontdiffuser::FontDiffuserSamplingConfig::default()
-                        },
-                        0,
-                        &llmfont_vec::GeometricConfig::default(),
-                        self.cleanup_cfg,
-                        Some(&mut hook),
-                    )
-                }
-                #[cfg(not(feature = "fontdiffuser"))]
-                {
-                    unreachable!("FlowVecFont always active in default builds")
-                }
-            };
+            let cand_res = self.synth.synthesize(&SynthesizerConditioning {
+                codepoint: input.codepoint,
+                skeleton: Some(&target_skel),
+                glyphwiki_index: self.gw_index,
+                glyph_standard: GlyphStandard::Gb,
+                style_pool: &style_pool,
+                providers: &providers,
+                seed: self.seed,
+                sampling: SamplingConfig {
+                    seed: self.seed,
+                    ..SamplingConfig::default()
+                },
+                cleanup_config: &self.cleanup_cfg,
+                compression: &self.comp_cfg,
+            });
 
             let (candidate, kage_passed, flagged_defect) = match cand_res {
-                Ok(g) => {
-                    let style_stats_refs: Vec<(&CanonicalGlyph, Option<&llmfont_kage::StructuralSkeleton>)> =
-                        style_cands.iter().map(|c| (&c.glyph, Some(&c.skeleton))).collect();
+                Ok(outcome) => {
+                    let style_stats_refs: Vec<(
+                        &CanonicalGlyph,
+                        Option<&llmfont_kage::StructuralSkeleton>,
+                    )> = style_pool
+                        .iter()
+                        .zip(style_skels.iter())
+                        .map(|(g, s)| (g, Some(s)))
+                        .collect();
                     let style_stats = StyleStats::from_samples(&style_stats_refs);
-                    let audit = audit_glyph(&g, Some(&target_skel), &style_stats, self.qa_cfg, 0);
+                    let audit =
+                        audit_glyph(&outcome.glyph, Some(&target_skel), &style_stats, &self.qa_cfg, 0);
                     let ok = audit.disposition == GlyphAuditDisposition::RoutineGlyph;
-                    (Some(g), ok, !ok)
+                    (Some(outcome.glyph), ok, !ok)
                 }
                 Err(_) => (None, false, true),
             };
@@ -852,23 +818,21 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
         gw_index: &gw_index,
         kangxi_index: kangxi_index.as_ref(),
         kangxi_excluded_base: &kangxi_excluded_base,
-        noto_serif: noto_serif.as_ref(),
-        noto_sans: noto_sans.as_ref(),
-        fvf: fvf_opt.as_ref(),
-        #[cfg(feature = "fontdiffuser")]
-        fd: fd_opt.as_ref(),
+        noto_serif: noto_faces.first(),
+        noto_sans: noto_faces.get(1),
+        synth,
+        extractor,
         seed: args.seed,
-        pre_cfg: &pre_cfg,
-        cleanup_cfg: &cleanup_cfg,
-        geo: &geo,
-        vec_cfg: &vec_cfg,
-        codec_cfg: &codec_cfg,
-        comp_cfg: &comp_cfg,
-        limits,
-        qa_cfg: &qa_cfg,
+        pre_cfg: llmfont_img::PreprocessConfig::default(),
+        weights: QualityWeights::default(),
+        cleanup_cfg,
+        codec_cfg,
+        comp_cfg: CompressionConfig::default(),
+        limits: ExpansionLimits::default(),
+        qa_cfg: QualityGateConfig::default(),
     };
 
-    run_benchmark_suite_with_vae_train(
+    let res = run_benchmark_suite_with_vae_train(
         &splits,
         &thresholds,
         args.seed,
@@ -876,26 +840,52 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> CliResult<BenchmarkSuiteReport> {
         &vae_train_chars,
         &mut evaluator,
         args.report_out.as_deref(),
-    )
+    );
+    let _ = evaluator.extractor.release();
+    res
 }
 
-fn load_noto_faces_from_dir(
-    dir: &Path,
-) -> (Option<llmfont_core::ReadOnlyFont>, Option<llmfont_core::ReadOnlyFont>) {
-    let mp = dir.join("noto-manifest.json");
-    let Ok(raw) = fs::read_to_string(mp) else {
-        return (None, None);
-    };
-    let Ok(pin) = serde_json::from_str::<crate::assets::NotoPinManifest>(&raw) else {
-        return (None, None);
-    };
-    let serif = llmfont_core::ReadOnlyFont::from_path(
-        dir.join(pin.filename_for(llmfont_ttf::NotoFontSlot::SerifSc)),
-    )
-    .ok();
-    let sans = llmfont_core::ReadOnlyFont::from_path(
-        dir.join(pin.filename_for(llmfont_ttf::NotoFontSlot::SansSc)),
-    )
-    .ok();
-    (serif, sans)
+fn load_benchmark_synthesizer(
+    args: &BenchmarkArgs,
+    cleanup_cfg: llmfont_pathops::CleanupConfig,
+) -> CliResult<Box<dyn llmfont_gen::MissingGlyphSynthesizer>> {
+    #[cfg(feature = "fontdiffuser")]
+    if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
+        eprintln!("{}", llmfont_gen::fontdiffuser::FONTDIFFUSER_LICENSE_NOTICE);
+        let fd_dir = args
+            .fontdiffuser_dir
+            .as_deref()
+            .ok_or_else(|| CliError::AssetVerification {
+                asset: "model:fontdiffuser".into(),
+                reason: "pass --fontdiffuser-dir with --generator fontdiffuser".into(),
+            })?;
+        return Ok(Box::new(llmfont_gen::FontDiffuserSynthesizer::load(fd_dir)?));
+    }
+
+    let fvf_path = args
+        .flowvecfont_ckpt
+        .as_deref()
+        .ok_or_else(|| CliError::AssetVerification {
+            asset: "model:flowvecfont-ref-xl".into(),
+            reason: "real 5-style benchmark requires --flowvecfont-ckpt <model.safetensors>".into(),
+        })?;
+    let ext_vae = resolve_benchmark_extended_vae(args)?;
+    Ok(Box::new(llmfont_gen::FlowVecFontSynthesizer::load(
+        fvf_path,
+        ext_vae.as_deref(),
+        cleanup_cfg,
+    )?))
+}
+
+fn resolve_benchmark_extended_vae(args: &BenchmarkArgs) -> CliResult<Option<std::path::PathBuf>> {
+    if let Some(p) = &args.extended_vae {
+        return Ok(Some(p.clone()));
+    }
+    if let Some(work_dir) = &args.work_dir {
+        if work_dir.join(crate::store::DB_FILENAME).is_file() {
+            let session = WorkspaceSession::open_readonly(work_dir)?;
+            return session.resolve_promoted_extended_vae_path(None);
+        }
+    }
+    Ok(None)
 }

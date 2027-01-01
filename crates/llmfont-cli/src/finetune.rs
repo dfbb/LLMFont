@@ -15,10 +15,13 @@ use llmfont_mlx::{AdamW, MemoryPressureController, SafetensorsAsset};
 use llmfont_pathops::CleanupConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::assets::EXTENDED_VAE_ASSET_PREFIX;
 use crate::benchmark::{assert_no_leakage, StyleSplit};
+use crate::cache::sha256_file_streaming;
 use crate::cli::FinetuneVaeArgs;
 use crate::error::{CliError, CliResult};
-use crate::lock::WorkspaceLock;
+use crate::session::WorkspaceSession;
+use crate::store::{AssetRecord, WorkspaceOverrides};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinetuneVaeReport {
@@ -64,8 +67,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
         CliError::Input("--kangxi-dir <path> is required for finetune-vae".into())
     })?;
 
-    // Hold exclusive workspace lock across the entire training, checkpointing, and promotion span (S-09).
-    let _lock = WorkspaceLock::try_acquire(&args.work_dir)?;
+    // Hold exclusive workspace lock and run startup recovery/cleanup across training & promotion.
+    let mut session =
+        WorkspaceSession::open_writer(&args.work_dir, WorkspaceOverrides::default())?;
 
     let out_dir = args
         .output_dir
@@ -88,9 +92,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
             )?;
             (v, o, state.rng_step, state.dataset_cursor)
         } else {
-            let asset = SafetensorsAsset::open(ckpt_asset_path)?;
-            // P-07: keep the newly extended VAE returned by `extend_max_len`.
-            let v = FvfVae::from_safetensors(&asset, base_cfg)?
+            let mut asset = SafetensorsAsset::open(ckpt_asset_path)?;
+            // Keep the newly extended VAE returned by `extend_max_len`.
+            let v = FvfVae::from_source(&mut asset, base_cfg)?
                 .extend_max_len(args.target_max_len)?;
             let o = AdamW::new(adamw_cfg)?;
             (v, o, 0u64, 0usize)
@@ -184,9 +188,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
     let mut gate_report = None;
     let mut promoted = false;
     if args.run_gate || args.promote {
-        let asset = SafetensorsAsset::open(Path::new(ckpt_asset_path))?;
-        let base_vae = FvfVae::from_safetensors(&asset, base_cfg)?;
-        let flow = FlowModel::from_safetensors(&asset, FlowConfig::default_ref_xl())?;
+        let mut asset = SafetensorsAsset::open(Path::new(ckpt_asset_path))?;
+        let base_vae = FvfVae::from_source(&mut asset, base_cfg)?;
+        let flow = FlowModel::from_source(&mut asset, FlowConfig::default_ref_xl())?;
 
         // P-08: partition real candidate glyphs by actual encoded token length (<=256 short vs >256 long).
         let mut all_gate_glyphs: Vec<CanonicalGlyph> = Vec::new();
@@ -256,7 +260,21 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
             &PromotionGateThresholds::default(),
         )?;
         if args.promote {
-            promote_extended_vae(&out_dir, ext_cfg, adamw_cfg, &rep)?;
+            let paths = promote_extended_vae(&out_dir, ext_cfg, adamw_cfg, &rep)?;
+            let (_, sha256) = sha256_file_streaming(&paths.weights_path)?;
+            session.record_asset(&AssetRecord {
+                asset_id: format!("{EXTENDED_VAE_ASSET_PREFIX}{}", args.target_max_len),
+                kind: "model_fvf_vae_ext_promoted".into(),
+                path: paths.weights_path.to_string_lossy().into_owned(),
+                sha256,
+                version: Some(format!("max_len={}", args.target_max_len)),
+                license: Some("MIT/Apache-2.0".into()),
+                metadata_json: Some(serde_json::json!({
+                    "max_len": args.target_max_len,
+                    "dataset_version": args.dataset_version,
+                    "promotion_status": "promoted",
+                }).to_string()),
+            })?;
             promoted = true;
         }
         gate_report = Some(rep);

@@ -11,6 +11,7 @@ pub mod flow;
 pub mod fontdiffuser;
 pub mod pipeline;
 pub mod references;
+pub mod synthesizer;
 pub mod vae;
 pub mod vae_ext;
 pub mod weights;
@@ -41,9 +42,15 @@ pub use references::{
     ContentRefProviders, ContentRefSlot, ContentRefSource, ContentReferenceSet,
     SelectedStyleReference, StyleReferenceCandidate, NUM_REFERENCES,
 };
+pub use synthesizer::{
+    load_noto_sc_faces, resolve_component_conditioning, stage3_overflow_fallback,
+    FlowVecFontSynthesizer, MissingGlyphSynthesizer, SynthesisOutcome, SynthesizerConditioning,
+};
+#[cfg(feature = "fontdiffuser")]
+pub use synthesizer::FontDiffuserSynthesizer;
 pub use vae::{FvfVae, FvfVaeConfig};
 pub use vae_ext::{
-    build_kangxi_training_split, evaluate_promotion_gate, load_production_vae_from_safetensors,
+    build_kangxi_training_split, evaluate_promotion_gate, load_production_vae,
     load_vae_training_checkpoint, load_vae_training_checkpoint_for_resume,
     partition_promotion_gate_glyphs, promote_extended_vae, run_promotion_gate_live,
     save_vae_training_checkpoint, save_vae_training_checkpoint_with_cursor, train_vae_step,
@@ -52,7 +59,4 @@ pub use vae_ext::{
     VaeStepMetrics, VaeTrainConfig, VaeTrainerState, VaeTrainingSample, CHECKPOINT_POINTER_FILE,
     PROMOTION_CANDIDATE, PROMOTION_PROMOTED, PROMOTION_STATUS_KEY,
 };
-pub use weights::{
-    validate_ref_xl_checkpoint, validate_ref_xl_safetensors, verify_pad_zero_invariant,
-    WeightValidationReport,
-};
+pub use weights::{validate_ref_xl_source, verify_pad_zero_invariant, WeightValidationReport};

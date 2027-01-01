@@ -5,14 +5,11 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-bytemuck.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 half.workspace = true
 hex.workspace = true
-llmfont-core.workspace = true
 memmap2.workspace = true
-safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -725,7 +725,7 @@ fn validate_contour_winding(contours: &[CubicContour]) -> CoreResult<()> {
                 depth += 1;
             }
         }
-        let expected = if depth % 2 == 0 {
+        let expected = if depth.is_multiple_of(2) {
             Winding::Clockwise
         } else {
             Winding::CounterClockwise

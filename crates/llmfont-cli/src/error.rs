@@ -107,8 +107,14 @@ impl CliError {
             | Self::Json(_)
             | Self::Core(_)
             | Self::Kage(_)
-            | Self::Mlx(_)
-            | Self::Ttf(_) => ExitCode::RuntimeError,
+            | Self::Mlx(_) => ExitCode::RuntimeError,
+            Self::Ttf(err) => match err {
+                llmfont_ttf::TtfError::MissingCodepoint { .. }
+                | llmfont_ttf::TtfError::HanNotoForbidden { .. }
+                | llmfont_ttf::TtfError::DuplicateCodepoint { .. }
+                | llmfont_ttf::TtfError::InvalidMetadata(_) => ExitCode::InputError,
+                _ => ExitCode::RuntimeError,
+            },
             Self::Qa(err) => match err {
                 llmfont_qa::QaError::InvalidInput(_)
                 | llmfont_qa::QaError::RoutineGlyphEscalationBlocked { .. }

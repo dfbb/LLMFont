@@ -1,8 +1,10 @@
 use std::cmp::Ordering;
 
 use llmfont_core::{CanonicalGlyph, GlyphProvenance};
+pub use llmfont_core::RepairDirective;
 use llmfont_kage::StructuralSkeleton;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::astra::{
     review_hard_glyph, AstraReviewOutcome, AstraReviewer, AstraSuggestedAction,
@@ -18,34 +20,28 @@ use crate::error::{QaError, QaResult};
 /// Hard ceiling on repair rounds executed per **Hard Glyph** (`docs/spec/llmfont-spec.md` §11).
 pub const MAX_REPAIR_ROUNDS: u8 = 3;
 
-/// Deterministic repair strategy dispatched to `GlyphRepairExecutor` by `repair_hard_glyph`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RepairAction {
-    Resample {
-        round: u8,
-        seed_offset: u64,
-        guidance_scale_delta: f32,
-        reinforce_content_refs: bool,
-        alternate_style_ref: bool,
-    },
-    Reassemble {
-        round: u8,
-        component_ids: Vec<String>,
-    },
-    BrushFallback {
-        round: u8,
-    },
-}
+/// Temporary compatibility alias while downstream crates migrate to `RepairDirective`.
+pub type RepairAction = RepairDirective;
 
-/// Request passed to `GlyphRepairExecutor::execute_repair`.
+/// Request passed to `GlyphRepairExecutor::execute_repair` and `MissingGlyphExecutor::execute_repair`.
 #[derive(Debug, Clone)]
 pub struct RepairRequest<'a> {
     pub codepoint: char,
-    pub action: RepairAction,
+    pub action: RepairDirective,
     pub skeleton: Option<&'a StructuralSkeleton>,
     pub current_audit: &'a GlyphAuditReport,
     pub astra_diagnosis: Option<&'a AstraValidationReport>,
+}
+
+/// Failure returned by `MissingGlyphExecutor` distinguishing recoverable synthesis
+/// errors (which enter Tier 2 zero-Astra retries / Tier 3 fallback) from fatal errors.
+#[derive(Debug, Error)]
+pub enum ExecutorFailure {
+    #[error("{0}")]
+    Recoverable(String),
+
+    #[error(transparent)]
+    Fatal(#[from] QaError),
 }
 
 /// Injectable port trait executing candidate synthesis for `(Resample, Reassemble, BrushFallback)`.
@@ -110,7 +106,7 @@ pub enum RepairStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepairRoundRecord {
     pub round: u8,
-    pub action: RepairAction,
+    pub action: RepairDirective,
     pub score: Option<CandidateScore>,
     pub adopted: bool,
     pub defects: Vec<DefectKind>,
@@ -163,6 +159,27 @@ impl<'a> RepairContext<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FatalPolicy {
+    ReturnOutcomeFailed,
+    ReturnErr,
+}
+
+pub(crate) struct Tier3Input<'a> {
+    pub codepoint: char,
+    pub initial_glyph: Option<CanonicalGlyph>,
+    pub initial_audit: GlyphAuditReport,
+    pub skeleton: Option<&'a StructuralSkeleton>,
+    pub style_stats: &'a StyleStats,
+    pub config: &'a QualityGateConfig,
+    pub content_refs: &'a [CanonicalGlyph],
+    pub style_refs: &'a [CanonicalGlyph],
+    pub contact_sheet_options: ContactSheetOptions,
+    pub max_rounds: u8,
+    pub local_retries_used: u32,
+    pub fatal_policy: FatalPolicy,
+}
+
 /// Bounded (max 3 rounds) **Hard Glyph** repair loop with strict lexicographic anti-regression.
 ///
 /// - Confirmed `SampleGlyph`s are refused (`QaError::SampleGlyphImmutable`).
@@ -192,15 +209,51 @@ pub fn repair_hard_glyph(
         ctx.config,
         ctx.local_retries_used,
     );
-    let mut best_glyph = initial_glyph;
+
+    run_tier3_repair(
+        Tier3Input {
+            codepoint,
+            initial_glyph: Some(initial_glyph),
+            initial_audit,
+            skeleton: ctx.skeleton,
+            style_stats: ctx.style_stats,
+            config: ctx.config,
+            content_refs: ctx.content_refs,
+            style_refs: ctx.style_refs,
+            contact_sheet_options: ctx.contact_sheet_options,
+            max_rounds: ctx.max_rounds,
+            local_retries_used: ctx.local_retries_used,
+            fatal_policy: FatalPolicy::ReturnOutcomeFailed,
+        },
+        reviewer,
+        |req| {
+            executor.execute_repair(req).map_err(|err| {
+                if err.is_fatal() {
+                    ExecutorFailure::Fatal(err)
+                } else {
+                    ExecutorFailure::Recoverable(err.to_string())
+                }
+            })
+        },
+    )
+}
+
+pub(crate) fn run_tier3_repair(
+    input: Tier3Input<'_>,
+    reviewer: Option<&mut dyn AstraReviewer>,
+    mut execute_step: impl FnMut(&RepairRequest<'_>) -> Result<CanonicalGlyph, ExecutorFailure>,
+) -> QaResult<RepairOutcome> {
+    let codepoint = input.codepoint;
+    let initial_audit = input.initial_audit;
+    let mut best_glyph = input.initial_glyph;
     let mut best_audit = initial_audit.clone();
     let mut best_score = CandidateScore::from_audit(&best_audit);
 
     // Cleared RoutineGlyphs exit immediately without touching Astra or the repair executor.
-    if initial_audit.disposition == GlyphAuditDisposition::RoutineGlyph {
+    if best_glyph.is_some() && initial_audit.disposition == GlyphAuditDisposition::RoutineGlyph {
         return Ok(RepairOutcome {
             status: RepairStatus::Accepted,
-            best_glyph: Some(best_glyph),
+            best_glyph,
             best_audit,
             rounds_executed: 0,
             astra_invoked: false,
@@ -217,15 +270,15 @@ pub fn repair_hard_glyph(
     let mut failure_reason: Option<String> = None;
 
     if initial_audit.should_invoke_astra() {
-        if let Some(rev) = reviewer {
+        if let (Some(glyph), Some(rev)) = (best_glyph.as_ref(), reviewer) {
             let entry = ContactSheetEntry {
                 codepoint,
-                candidate: best_glyph.clone(),
-                content_refs: ctx.content_refs.to_vec(),
-                style_refs: ctx.style_refs.to_vec(),
+                candidate: glyph.clone(),
+                content_refs: input.content_refs.to_vec(),
+                style_refs: input.style_refs.to_vec(),
                 label: Some("HARD".into()),
             };
-            let sheet = render_contact_sheet(&[entry], &ctx.contact_sheet_options)?;
+            let sheet = render_contact_sheet(&[entry], &input.contact_sheet_options)?;
             astra_invoked = true;
             match review_hard_glyph(rev, &initial_audit, sheet.png_bytes, None) {
                 Ok(AstraReviewOutcome::Report(report)) => {
@@ -237,17 +290,20 @@ pub fn repair_hard_glyph(
                 }
                 Ok(AstraReviewOutcome::OfflineBypass { .. }) => {}
                 Err(err) if err.is_fatal() => {
-                    return Ok(RepairOutcome {
-                        status: RepairStatus::Failed,
-                        best_glyph: Some(best_glyph),
-                        best_audit,
-                        rounds_executed: 0,
-                        astra_invoked,
-                        astra_report,
-                        common_rule_flagged,
-                        history: Vec::new(),
-                        failure_reason: Some(err.to_string()),
-                    });
+                    return match input.fatal_policy {
+                        FatalPolicy::ReturnErr => Err(err),
+                        FatalPolicy::ReturnOutcomeFailed => Ok(RepairOutcome {
+                            status: RepairStatus::Failed,
+                            best_glyph,
+                            best_audit,
+                            rounds_executed: 0,
+                            astra_invoked,
+                            astra_report,
+                            common_rule_flagged,
+                            history: Vec::new(),
+                            failure_reason: Some(err.to_string()),
+                        }),
+                    };
                 }
                 Err(err) => {
                     // Non-fatal Astra timeout/exit/invalid JSON falls back cleanly to local repair.
@@ -257,8 +313,8 @@ pub fn repair_hard_glyph(
         }
     }
 
-    let max_rounds = ctx.max_rounds.clamp(1, MAX_REPAIR_ROUNDS);
-    let reliable_decomp = ctx
+    let max_rounds = input.max_rounds.clamp(1, MAX_REPAIR_ROUNDS);
+    let reliable_decomp = input
         .skeleton
         .map(|s| s.has_reliable_decomposition && !s.root_component_ids.is_empty())
         .unwrap_or(false);
@@ -276,10 +332,10 @@ pub fn repair_hard_glyph(
     let mut rounds_executed = 0u8;
 
     for round in 1..=max_rounds {
-        let action = next_repair_action(
+        let action = next_repair_directive(
             round,
             max_rounds,
-            ctx.skeleton,
+            input.skeleton,
             reliable_decomp,
             suggested,
             tried_resample,
@@ -287,21 +343,21 @@ pub fn repair_hard_glyph(
             tried_brush,
         );
         match &action {
-            RepairAction::Resample { .. } => tried_resample = true,
-            RepairAction::Reassemble { .. } => tried_reassemble = true,
-            RepairAction::BrushFallback { .. } => tried_brush = true,
+            RepairDirective::Resample { .. } => tried_resample = true,
+            RepairDirective::Reassemble { .. } => tried_reassemble = true,
+            RepairDirective::BrushFallback { .. } => tried_brush = true,
         }
 
         let req = RepairRequest {
             codepoint,
             action: action.clone(),
-            skeleton: ctx.skeleton,
+            skeleton: input.skeleton,
             current_audit: &best_audit,
             astra_diagnosis: astra_report.as_ref(),
         };
         rounds_executed = round;
 
-        match executor.execute_repair(&req) {
+        match execute_step(&req) {
             Ok(candidate) => {
                 if matches!(candidate.provenance(), GlyphProvenance::SampleGlyph { .. }) {
                     return Err(QaError::InvariantViolation(format!(
@@ -311,17 +367,17 @@ pub fn repair_hard_glyph(
                 }
                 let cand_audit = audit_glyph(
                     &candidate,
-                    ctx.skeleton,
-                    ctx.style_stats,
-                    ctx.config,
-                    ctx.local_retries_used,
+                    input.skeleton,
+                    input.style_stats,
+                    input.config,
+                    input.local_retries_used,
                 );
                 let cand_score = CandidateScore::from_audit(&cand_audit);
                 // Strictly greater only: ties keep the incumbent to prevent regression churn.
                 let adopted = compare_candidates(&best_score, &cand_score) == Ordering::Less;
                 let defects = cand_audit.defects.iter().map(|d| d.kind).collect();
                 if adopted {
-                    best_glyph = candidate;
+                    best_glyph = Some(candidate);
                     best_audit = cand_audit;
                     best_score = cand_score;
                 }
@@ -337,7 +393,7 @@ pub fn repair_hard_glyph(
                     break;
                 }
             }
-            Err(err) if err.is_fatal() => {
+            Err(ExecutorFailure::Fatal(err)) => {
                 let msg = err.to_string();
                 history.push(RepairRoundRecord {
                     round,
@@ -347,34 +403,37 @@ pub fn repair_hard_glyph(
                     defects: Vec::new(),
                     error: Some(msg.clone()),
                 });
-                return Ok(RepairOutcome {
-                    status: RepairStatus::Failed,
-                    best_glyph: Some(best_glyph),
-                    best_audit,
-                    rounds_executed,
-                    astra_invoked,
-                    astra_report,
-                    common_rule_flagged,
-                    history,
-                    failure_reason: Some(msg),
-                });
+                return match input.fatal_policy {
+                    FatalPolicy::ReturnErr => Err(err),
+                    FatalPolicy::ReturnOutcomeFailed => Ok(RepairOutcome {
+                        status: RepairStatus::Failed,
+                        best_glyph,
+                        best_audit,
+                        rounds_executed,
+                        astra_invoked,
+                        astra_report,
+                        common_rule_flagged,
+                        history,
+                        failure_reason: Some(msg),
+                    }),
+                };
             }
-            Err(err) => {
+            Err(ExecutorFailure::Recoverable(reason)) => {
                 history.push(RepairRoundRecord {
                     round,
                     action,
                     score: None,
                     adopted: false,
                     defects: Vec::new(),
-                    error: Some(err.to_string()),
+                    error: Some(reason),
                 });
             }
         }
     }
 
-    let status = if best_audit.passed_local_gate {
+    let status = if best_glyph.is_some() && best_audit.passed_local_gate {
         RepairStatus::Accepted
-    } else if best_audit.is_valid_non_empty {
+    } else if best_glyph.is_some() && best_audit.is_valid_non_empty {
         RepairStatus::Unresolved
     } else {
         RepairStatus::Failed
@@ -382,7 +441,7 @@ pub fn repair_hard_glyph(
 
     Ok(RepairOutcome {
         status,
-        best_glyph: Some(best_glyph),
+        best_glyph,
         best_audit,
         rounds_executed,
         astra_invoked,
@@ -394,7 +453,7 @@ pub fn repair_hard_glyph(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn next_repair_action(
+fn next_repair_directive(
     round: u8,
     max_rounds: u8,
     skeleton: Option<&StructuralSkeleton>,
@@ -403,24 +462,26 @@ fn next_repair_action(
     tried_resample: bool,
     tried_reassemble: bool,
     tried_brush: bool,
-) -> RepairAction {
+) -> RepairDirective {
     let component_ids = skeleton
         .map(|s| s.root_component_ids.clone())
         .unwrap_or_default();
 
     // Always guarantee BrushFallback runs by the final round if no accepted candidate yet.
     if round == max_rounds && !tried_brush {
-        return RepairAction::BrushFallback { round };
+        return RepairDirective::BrushFallback { round };
     }
 
     if round == 1 {
         return match suggested {
-            Some(AstraSuggestedAction::Reassemble) if reliable_decomp => RepairAction::Reassemble {
-                round,
-                component_ids,
-            },
-            Some(AstraSuggestedAction::BrushFallback) => RepairAction::BrushFallback { round },
-            _ => RepairAction::Resample {
+            Some(AstraSuggestedAction::Reassemble) if reliable_decomp => {
+                RepairDirective::Reassemble {
+                    round,
+                    component_ids,
+                }
+            }
+            Some(AstraSuggestedAction::BrushFallback) => RepairDirective::BrushFallback { round },
+            _ => RepairDirective::Resample {
                 round,
                 seed_offset: 1,
                 guidance_scale_delta: 0.5,
@@ -431,17 +492,17 @@ fn next_repair_action(
     }
 
     if reliable_decomp && !tried_reassemble {
-        return RepairAction::Reassemble {
+        return RepairDirective::Reassemble {
             round,
             component_ids,
         };
     }
 
     if !tried_brush {
-        return RepairAction::BrushFallback { round };
+        return RepairDirective::BrushFallback { round };
     }
 
-    RepairAction::Resample {
+    RepairDirective::Resample {
         round,
         seed_offset: u64::from(round),
         guidance_scale_delta: if tried_resample { 1.0 } else { 0.5 },

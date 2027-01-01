@@ -65,7 +65,6 @@ fn fontdiffuser_loads_real_pth_and_generates_valid_canonical_glyph_on_m5_max() {
             0,
             &GeometricConfig::default(),
             &CleanupConfig::default(),
-            None,
         )
         .expect("generate valid CanonicalGlyph via FontDiffuser");
     glyph.validate().expect("valid canonical glyph");

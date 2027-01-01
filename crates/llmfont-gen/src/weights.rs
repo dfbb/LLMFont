@@ -1,10 +1,11 @@
-//! Shared weight-loading and validation helpers over `CheckpointArchive` and `SafetensorsAsset`.
+//! Shared weight-loading and validation helpers over `llmfont_mlx::TensorSource`.
 
 use std::collections::BTreeSet;
 
-use llmfont_mlx::{Array, CheckpointArchive, DType, SafetensorsAsset, TensorMeta};
+use llmfont_mlx::{Array, DType, TensorSource};
 use serde::{Deserialize, Serialize};
 
+use crate::codec::ElementType;
 use crate::error::{GenError, GenResult};
 use crate::flow::{expected_flow_specs, FlowConfig};
 use crate::vae::{expected_vae_specs, FvfVaeConfig};
@@ -27,7 +28,7 @@ impl TensorSpec {
     }
 }
 
-/// Summary returned by `validate_ref_xl_checkpoint` / `validate_ref_xl_safetensors`.
+/// Summary returned by `validate_ref_xl_source`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeightValidationReport {
     pub total_tensors: usize,
@@ -36,90 +37,24 @@ pub struct WeightValidationReport {
     pub pad_row_norm: f32,
 }
 
-/// Uniform read-only weight source abstracting `.ckpt` archives and native `.safetensors` assets.
-pub(crate) trait WeightSource {
-    fn tensor_names(&self) -> Vec<String>;
-    fn tensor_meta(&self, name: &str) -> Option<TensorMeta>;
-    fn read_tensor_f32(&mut self, name: &str) -> GenResult<Vec<f32>>;
-    fn load_array(&mut self, name: &str) -> GenResult<Array>;
-    fn metadata_max_len(&self) -> Option<usize>;
+pub(crate) fn metadata_max_len(source: &dyn TensorSource) -> Option<usize> {
+    source
+        .metadata()
+        .get("max_len")
+        .and_then(|s| s.parse::<usize>().ok())
 }
 
-impl WeightSource for CheckpointArchive {
-    fn tensor_names(&self) -> Vec<String> {
-        CheckpointArchive::tensor_names(self)
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect()
+pub(crate) fn load_array_from_source(source: &mut dyn TensorSource, name: &str) -> GenResult<Array> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let device = llmfont_mlx::Device::default_device()?;
+        Ok(source.load_tensor(name, &device)?)
     }
-
-    fn tensor_meta(&self, name: &str) -> Option<TensorMeta> {
-        CheckpointArchive::tensor_meta(self, name).cloned()
-    }
-
-    fn read_tensor_f32(&mut self, name: &str) -> GenResult<Vec<f32>> {
-        Ok(CheckpointArchive::read_tensor_f32(self, name)?)
-    }
-
-    fn load_array(&mut self, name: &str) -> GenResult<Array> {
-        Ok(CheckpointArchive::load_array(self, name)?)
-    }
-
-    fn metadata_max_len(&self) -> Option<usize> {
-        self.hyper_parameters()
-            .get("vae_checkpoint")
-            .and_then(|v| v.get("max_len"))
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .or_else(|| {
-                self.hyper_parameters()
-                    .get("max_len")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-            })
-    }
-}
-
-impl WeightSource for SafetensorsAsset {
-    fn tensor_names(&self) -> Vec<String> {
-        SafetensorsAsset::tensor_names(self)
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect()
-    }
-
-    fn tensor_meta(&self, name: &str) -> Option<TensorMeta> {
-        SafetensorsAsset::tensor_meta(self, name).cloned()
-    }
-
-    fn read_tensor_f32(&mut self, name: &str) -> GenResult<Vec<f32>> {
-        let meta = SafetensorsAsset::tensor_meta(self, name)
-            .ok_or_else(|| GenError::WeightMismatch(format!("missing tensor {name:?}")))?
-            .clone();
-        if meta.dtype != DType::Float32 {
-            return Err(GenError::WeightMismatch(format!(
-                "tensor {name:?} expected f32, got {}",
-                meta.dtype.name()
-            )));
-        }
-        let bytes = SafetensorsAsset::read_tensor_bytes(self, name)?;
-        let out = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect();
-        Ok(out)
-    }
-
-    fn load_array(&mut self, name: &str) -> GenResult<Array> {
-        Ok(SafetensorsAsset::load_array(self, name)?)
-    }
-
-    fn metadata_max_len(&self) -> Option<usize> {
-        self.metadata()
-            .get("max_len")
-            .and_then(|s| s.parse::<usize>().ok())
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let info = source.tensor_info(name)?;
+        let bytes = source.read_tensor_bytes(name)?;
+        Ok(Array::from_raw_bytes(&bytes, &info.shape, info.dtype)?)
     }
 }
 
@@ -134,14 +69,14 @@ pub(crate) fn reject_str_xl_names(names: &[String]) -> GenResult<()> {
 }
 
 pub(crate) fn validate_specs(
-    source: &impl WeightSource,
+    source: &dyn TensorSource,
     specs: &[TensorSpec],
     expected_max_len: Option<usize>,
 ) -> GenResult<()> {
     let names = source.tensor_names();
     reject_str_xl_names(&names)?;
     if let Some(want) = expected_max_len {
-        let actual = source.metadata_max_len().ok_or_else(|| {
+        let actual = metadata_max_len(source).ok_or_else(|| {
             GenError::WeightMismatch(format!(
                 "checkpoint missing required metadata max_len (expected {want})"
             ))
@@ -161,8 +96,8 @@ pub(crate) fn validate_specs(
             )));
         }
         let meta = source
-            .tensor_meta(&spec.name)
-            .ok_or_else(|| GenError::WeightMismatch(format!("missing meta for {:?}", spec.name)))?;
+            .tensor_info(&spec.name)
+            .map_err(|_| GenError::WeightMismatch(format!("missing meta for {:?}", spec.name)))?;
         if meta.shape != spec.shape {
             return Err(GenError::WeightMismatch(format!(
                 "tensor {:?} shape mismatch: expected {:?}, got {:?}",
@@ -211,75 +146,10 @@ fn row_l2_norm(row: &[f32]) -> f32 {
     row.iter().map(|v| v * v).sum::<f32>().sqrt()
 }
 
-/// Validate a `FlowVecFont-REF/XL` `.ckpt` archive without loading tensors onto Metal/GPU.
-pub fn validate_ref_xl_checkpoint(
-    archive: &mut CheckpointArchive,
-    vae_cfg: &FvfVaeConfig,
-    flow_cfg: &FlowConfig,
-) -> GenResult<WeightValidationReport> {
-    validate_ref_xl_source(archive, vae_cfg, flow_cfg)
-}
-
-/// Borrowed `WeightSource` wrapper for immutable `SafetensorsAsset`.
-pub(crate) struct SafetensorsRef<'a>(pub &'a SafetensorsAsset);
-
-impl WeightSource for SafetensorsRef<'_> {
-    fn tensor_names(&self) -> Vec<String> {
-        self.0
-            .tensor_names()
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect()
-    }
-
-    fn tensor_meta(&self, name: &str) -> Option<TensorMeta> {
-        self.0.tensor_meta(name).cloned()
-    }
-
-    fn read_tensor_f32(&mut self, name: &str) -> GenResult<Vec<f32>> {
-        let meta = self
-            .0
-            .tensor_meta(name)
-            .ok_or_else(|| GenError::WeightMismatch(format!("missing tensor {name:?}")))?;
-        if meta.dtype != DType::Float32 {
-            return Err(GenError::WeightMismatch(format!(
-                "tensor {name:?} expected f32, got {}",
-                meta.dtype.name()
-            )));
-        }
-        let bytes = self.0.read_tensor_bytes(name)?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect())
-    }
-
-    fn load_array(&mut self, name: &str) -> GenResult<Array> {
-        Ok(self.0.load_array(name)?)
-    }
-
-    fn metadata_max_len(&self) -> Option<usize> {
-        self.0
-            .metadata()
-            .get("max_len")
-            .and_then(|s| s.parse::<usize>().ok())
-    }
-}
-
-/// Validate a converted `FlowVecFont-REF/XL` `.safetensors` asset without loading onto Metal/GPU.
-pub fn validate_ref_xl_safetensors(
-    asset: &SafetensorsAsset,
-    vae_cfg: &FvfVaeConfig,
-    flow_cfg: &FlowConfig,
-) -> GenResult<WeightValidationReport> {
-    let mut wrapped = SafetensorsRef(asset);
-    validate_ref_xl_source(&mut wrapped, vae_cfg, flow_cfg)
-}
-
-fn validate_ref_xl_source(
-    source: &mut impl WeightSource,
+/// Validate a `FlowVecFont-REF/XL` tensor source (`.ckpt`, `.safetensors`, or in-memory)
+/// without loading tensors onto Metal/GPU.
+pub fn validate_ref_xl_source(
+    source: &mut dyn TensorSource,
     vae_cfg: &FvfVaeConfig,
     flow_cfg: &FlowConfig,
 ) -> GenResult<WeightValidationReport> {
@@ -291,7 +161,7 @@ fn validate_ref_xl_source(
     validate_specs(source, &all, Some(vae_cfg.max_len))?;
 
     let type_emb = source.read_tensor_f32("vae.encoder.embed.type_embedding.weight")?;
-    let pad_row_norm = verify_pad_zero_invariant(&type_emb, 7, vae_cfg.d_model)?;
+    let pad_row_norm = verify_pad_zero_invariant(&type_emb, ElementType::COUNT, vae_cfg.d_model)?;
 
     Ok(WeightValidationReport {
         total_tensors: source.tensor_names().len(),

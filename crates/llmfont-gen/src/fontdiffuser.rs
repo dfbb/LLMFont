@@ -4,20 +4,18 @@
 //! `FontDiffuser` weights are released strictly for **non-commercial research** use.
 //! Default `llmfont-gen` builds completely exclude this module and its `llmfont-vec` dependency.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use llmfont_core::{
-    CanonicalGlyph, CubicContour, CubicSegment, FillRule, GlyphProvenance, GrayBitmap, Point,
-    RawOutline, CANONICAL_ASCENDER, CANONICAL_UPEM, HAN_ADVANCE_WIDTH,
-};
-use llmfont_mlx::{eval_all, Array, CheckpointArchive, DType, SafetensorsAsset};
+use llmfont_core::{CanonicalGlyph, GlyphProvenance, GrayBitmap};
+use llmfont_mlx::{eval_all, Array, CheckpointArchive, DType, TensorSource};
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
-use llmfont_vec::GeometricConfig;
+use llmfont_vec::{GeometricConfig, GeometricVectorizer};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GenError, GenResult};
 use crate::flow::timestep_sinusoidal_embedding;
+use crate::weights::load_array_from_source;
 
 /// Mandatory model ID stamped into `GlyphProvenance::Generated`.
 pub const FONTDIFFUSER_MODEL_ID: &str = "fontdiffuser";
@@ -28,11 +26,6 @@ pub const FONTDIFFUSER_LICENSE_NOTICE: &str =
 
 /// Expected input/output square raster resolution for `FontDiffuser`.
 pub const FONTDIFFUSER_IMAGE_SIZE: usize = 96;
-
-/// Caller-supplied vectorization hook bridging `llmfont_vec::GeometricVectorizer` (from Tier-4
-/// `llmfont-cli`, which directly depends on both `llmfont-img` and `llmfont-vec`).
-pub type FontDiffuserVectorizeHook<'a> =
-    &'a mut dyn FnMut(&GrayBitmap, char, &GeometricConfig) -> GenResult<RawOutline>;
 
 /// Validation summary across `{content_encoder, style_encoder, unet}.pth`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,31 +176,14 @@ pub fn validate_fontdiffuser_checkpoints(
     })
 }
 
-fn load_tensor_nhwc_from_ckpt(arch: &mut CheckpointArchive, name: &str) -> GenResult<Array> {
-    let meta = arch
-        .tensor_meta(name)
-        .ok_or_else(|| GenError::WeightMismatch(format!("missing tensor {name:?}")))?
-        .clone();
-    if meta.dtype != DType::Float32 {
-        return Err(GenError::WeightMismatch(format!(
-            "tensor {name:?} expected f32, got {}",
-            meta.dtype.name()
-        )));
-    }
-    if meta.shape.len() == 4 {
-        let raw = arch.read_tensor_f32(name)?;
-        let (o, c, kh, kw) = (meta.shape[0], meta.shape[1], meta.shape[2], meta.shape[3]);
-        let nhwc = nchw_to_nhwc_f32(&raw, o, c, kh, kw);
-        Ok(Array::from_f32(&nhwc, &[o, kh, kw, c])?)
-    } else {
-        Ok(arch.load_array(name)?)
-    }
-}
-
-fn load_tensor_nhwc_from_st(asset: &SafetensorsAsset, name: &str, already_nhwc: bool) -> GenResult<Array> {
-    let meta = asset
-        .tensor_meta(name)
-        .ok_or_else(|| GenError::WeightMismatch(format!("missing tensor {name:?}")))?;
+fn load_tensor_nhwc(
+    source: &mut dyn TensorSource,
+    name: &str,
+    already_nhwc: bool,
+) -> GenResult<Array> {
+    let meta = source
+        .tensor_info(name)
+        .map_err(|_| GenError::WeightMismatch(format!("missing tensor {name:?}")))?;
     if meta.dtype != DType::Float32 {
         return Err(GenError::WeightMismatch(format!(
             "tensor {name:?} expected f32, got {}",
@@ -215,18 +191,12 @@ fn load_tensor_nhwc_from_st(asset: &SafetensorsAsset, name: &str, already_nhwc: 
         )));
     }
     if meta.shape.len() == 4 && !already_nhwc {
-        let bytes = asset.read_tensor_bytes(name)?;
-        let raw: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect();
+        let raw = source.read_tensor_f32(name)?;
         let (o, c, kh, kw) = (meta.shape[0], meta.shape[1], meta.shape[2], meta.shape[3]);
         let nhwc = nchw_to_nhwc_f32(&raw, o, c, kh, kw);
         Ok(Array::from_f32(&nhwc, &[o, kh, kw, c])?)
     } else {
-        Ok(asset.load_array(name)?)
+        load_array_from_source(source, name)
     }
 }
 
@@ -774,23 +744,22 @@ impl FontDiffuser {
             ("unet", "unet.pth"),
         ] {
             let mut arch = CheckpointArchive::open(dir.join(file))?;
-            let names: Vec<String> = arch.tensor_names().into_iter().map(ToOwned::to_owned).collect();
-            for name in names {
-                let arr = load_tensor_nhwc_from_ckpt(&mut arch, &name)?;
+            for name in TensorSource::tensor_names(&arch) {
+                let arr = load_tensor_nhwc(&mut arch, &name, false)?;
                 map.insert(format!("{part}.{name}"), arr);
             }
         }
         Self::from_weights(Weights { map })
     }
 
-    /// Load a cached combined `.safetensors` file (transposing NCHW conv weights unless
+    /// Load a combined `FontDiffuser` source (transposing NCHW conv weights unless
     /// metadata `layout == "nhwc"`).
-    pub fn from_safetensors(asset: &SafetensorsAsset) -> GenResult<Self> {
-        let already_nhwc = asset.metadata().get("layout").map(String::as_str) == Some("nhwc");
+    pub fn from_source(source: &mut dyn TensorSource) -> GenResult<Self> {
+        let already_nhwc = source.metadata().get("layout").map(String::as_str) == Some("nhwc");
         let mut map = BTreeMap::new();
-        for name in asset.tensor_names() {
-            let arr = load_tensor_nhwc_from_st(asset, name, already_nhwc)?;
-            map.insert(name.to_string(), arr);
+        for name in source.tensor_names() {
+            let arr = load_tensor_nhwc(source, &name, already_nhwc)?;
+            map.insert(name, arr);
         }
         Self::from_weights(Weights { map })
     }
@@ -1137,7 +1106,6 @@ impl FontDiffuser {
         repair_round: u8,
         geometric_cfg: &GeometricConfig,
         cleanup_cfg: &CleanupConfig,
-        vectorize_hook: Option<FontDiffuserVectorizeHook<'_>>,
     ) -> GenResult<CanonicalGlyph> {
         let raster = self.sample_96x96(content_gray, style_gray, sampling)?;
         let refs = vec![
@@ -1153,7 +1121,6 @@ impl FontDiffuser {
             repair_round,
             geometric_cfg,
             cleanup_cfg,
-            vectorize_hook,
         )
     }
 }
@@ -1176,9 +1143,9 @@ fn bitmap_to_rgb_nhwc(bm: &GrayBitmap) -> GenResult<Array> {
     )?)
 }
 
-/// Route a `96×96` grayscale raster (0 = ink, 255 = white background) into a validated
-/// `CanonicalGlyph` with `GlyphProvenance::Generated { model: "fontdiffuser", ... }` and
-/// non-commercial license metadata.
+/// Route a `96×96` grayscale raster (0 = ink, 255 = white background) directly through
+/// `llmfont_vec::GeometricVectorizer::vectorize_gray_bitmap` into a validated `CanonicalGlyph`
+/// with `GlyphProvenance::Generated { model: "fontdiffuser", ... }` and non-commercial license metadata.
 pub fn raster96_to_canonical_glyph(
     raster: &GrayBitmap,
     codepoint: char,
@@ -1186,13 +1153,19 @@ pub fn raster96_to_canonical_glyph(
     repair_round: u8,
     geometric_cfg: &GeometricConfig,
     cleanup_cfg: &CleanupConfig,
-    vectorize_hook: Option<FontDiffuserVectorizeHook<'_>>,
 ) -> GenResult<CanonicalGlyph> {
-    geometric_cfg.validate().map_err(|e| GenError::InvalidConfig(e.to_string()))?;
-    let raw = match vectorize_hook {
-        Some(hook) => hook(raster, codepoint, geometric_cfg)?,
-        None => trace_binary_grid(raster, codepoint, 128)?,
+    geometric_cfg
+        .validate()
+        .map_err(|e| GenError::InvalidConfig(e.to_string()))?;
+    // Invert FontDiffuser's white-background polarity (0 = ink) into GeometricVectorizer's ink mask (255 = ink).
+    let ink_bitmap = GrayBitmap {
+        width: raster.width,
+        height: raster.height,
+        pixels: raster.pixels.iter().map(|&p| 255 - p).collect(),
     };
+    let raw = GeometricVectorizer::new(*geometric_cfg)
+        .vectorize_gray_bitmap(&ink_bitmap, codepoint)
+        .map_err(|e| GenError::InvalidOutline(e.to_string()))?;
     if !refs.iter().any(|r| r.contains("non-commercial")) {
         refs.push(FONTDIFFUSER_LICENSE_NOTICE.to_string());
     }
@@ -1207,110 +1180,4 @@ pub fn raster96_to_canonical_glyph(
         cleanup_cfg,
     )?;
     Ok(glyph)
-}
-
-/// Exact directed boundary-edge contour tracer over a dark-on-white grayscale bitmap.
-/// Produces closed CW-outer / CCW-inner contours with zero crossings prior to `llmfont-pathops`.
-fn trace_binary_grid(bm: &GrayBitmap, codepoint: char, threshold: u8) -> GenResult<RawOutline> {
-    let w = bm.width as usize;
-    let h = bm.height as usize;
-    let is_ink = |x: isize, y: isize| -> bool {
-        if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
-            false
-        } else {
-            bm.pixels[y as usize * w + x as usize] < threshold
-        }
-    };
-
-    let mut outgoing: HashMap<(isize, isize), Vec<(isize, isize)>> = HashMap::new();
-    for y in 0..h as isize {
-        for x in 0..w as isize {
-            if !is_ink(x, y) {
-                continue;
-            }
-            if !is_ink(x, y - 1) {
-                outgoing.entry((x, y)).or_default().push((x + 1, y));
-            }
-            if !is_ink(x + 1, y) {
-                outgoing.entry((x + 1, y)).or_default().push((x + 1, y + 1));
-            }
-            if !is_ink(x, y + 1) {
-                outgoing.entry((x + 1, y + 1)).or_default().push((x, y + 1));
-            }
-            if !is_ink(x - 1, y) {
-                outgoing.entry((x, y + 1)).or_default().push((x, y));
-            }
-        }
-    }
-
-    let mut contours = Vec::new();
-    let sx = CANONICAL_UPEM / w as f64;
-    let sy = CANONICAL_UPEM / h as f64;
-    let to_pt = |p: (isize, isize)| Point::new(p.0 as f64 * sx, CANONICAL_ASCENDER - p.1 as f64 * sy);
-
-    while let Some((&start, _)) = outgoing.iter().find(|(_, v)| !v.is_empty()) {
-        let mut loop_pts = vec![start];
-        let mut prev = start;
-        let mut curr = {
-            let list = outgoing.get_mut(&start).expect("start");
-            let next = list.pop().expect("edge");
-            if list.is_empty() {
-                outgoing.remove(&start);
-            }
-            next
-        };
-        while curr != start {
-            loop_pts.push(curr);
-            let dir = (curr.0 - prev.0, curr.1 - prev.1);
-            let list = outgoing.get_mut(&curr).ok_or_else(|| {
-                GenError::InvalidOutline("open boundary loop in FontDiffuser raster".into())
-            })?;
-            // Prefer right turn at saddle vertices (keeps loops simple).
-            let pick = if list.len() > 1 {
-                let right = (-dir.1, dir.0);
-                list.iter()
-                    .position(|&n| (n.0 - curr.0, n.1 - curr.1) == right)
-                    .unwrap_or(list.len() - 1)
-            } else {
-                0
-            };
-            let next = list.swap_remove(pick);
-            if list.is_empty() {
-                outgoing.remove(&curr);
-            }
-            prev = curr;
-            curr = next;
-        }
-
-        // Collapse collinear runs.
-        let mut simplified = Vec::new();
-        let n = loop_pts.len();
-        for i in 0..n {
-            let a = loop_pts[(i + n - 1) % n];
-            let b = loop_pts[i];
-            let c = loop_pts[(i + 1) % n];
-            if (b.0 - a.0) * (c.1 - b.1) != (b.1 - a.1) * (c.0 - b.0) {
-                simplified.push(to_pt(b));
-            }
-        }
-        if simplified.len() >= 3 {
-            let m = simplified.len();
-            let segs = (0..m)
-                .map(|i| CubicSegment::from_line(simplified[i], simplified[(i + 1) % m]))
-                .collect();
-            contours.push(CubicContour::new(segs));
-        }
-    }
-
-    if contours.is_empty() {
-        return Err(GenError::InvalidOutline(
-            "FontDiffuser raster contained no foreground ink contours".into(),
-        ));
-    }
-    Ok(RawOutline::new(
-        Some(codepoint),
-        contours,
-        FillRule::NonZero,
-        Some(HAN_ADVANCE_WIDTH),
-    ))
 }

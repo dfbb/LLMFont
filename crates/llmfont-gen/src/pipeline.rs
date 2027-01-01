@@ -1,7 +1,7 @@
 //! End-to-end `FlowVecFont-REF/XL` inference pipeline routing outputs through `llmfont-pathops`.
 
 use llmfont_core::{CanonicalGlyph, GlyphProvenance, RawOutline};
-use llmfont_mlx::{eval_all, Array, CheckpointArchive, DType, SafetensorsAsset};
+use llmfont_mlx::{eval_all, Array, DType, TensorSource};
 use llmfont_pathops::{cleanup_outline_with_report, CleanupConfig, CleanupReport, MetricsPolicy};
 use serde::{Deserialize, Serialize};
 
@@ -70,32 +70,16 @@ impl FlowVecFontRefXl {
         }
     }
 
-    pub fn from_checkpoint(
-        archive: &mut CheckpointArchive,
+    /// Load both `FvfVae` and `FlowModel` from any `llmfont_mlx::TensorSource`.
+    pub fn from_source(
+        source: &mut dyn TensorSource,
         vae_cfg: FvfVaeConfig,
         flow_cfg: FlowConfig,
         codec_config: CodecConfig,
         cleanup_config: CleanupConfig,
     ) -> GenResult<Self> {
-        let vae = FvfVae::from_checkpoint(archive, vae_cfg)?;
-        let flow = FlowModel::from_checkpoint(archive, flow_cfg)?;
-        Ok(Self {
-            vae,
-            flow,
-            codec_config,
-            cleanup_config,
-        })
-    }
-
-    pub fn from_safetensors(
-        asset: &SafetensorsAsset,
-        vae_cfg: FvfVaeConfig,
-        flow_cfg: FlowConfig,
-        codec_config: CodecConfig,
-        cleanup_config: CleanupConfig,
-    ) -> GenResult<Self> {
-        let vae = FvfVae::from_safetensors(asset, vae_cfg)?;
-        let flow = FlowModel::from_safetensors(asset, flow_cfg)?;
+        let vae = FvfVae::from_source(source, vae_cfg)?;
+        let flow = FlowModel::from_source(source, flow_cfg)?;
         Ok(Self {
             vae,
             flow,

@@ -641,7 +641,7 @@ fn parse_transform(s: &str) -> CoreResult<Affine> {
                 )));
             }
         };
-        acc = acc * op;
+        acc *= op;
         rest = after_open[close + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
     }
     Ok(acc)

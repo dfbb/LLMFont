@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use kurbo::{Point as KPoint, Vec2};
 use llmfont_core::{
-    CubicContour, CubicSegment, FillRule, Point, RawOutline, CANONICAL_ASCENDER, CANONICAL_UPEM,
-    HAN_ADVANCE_WIDTH, MIN_CONTOUR_AREA,
+    CubicContour, CubicSegment, FillRule, GrayBitmap, Point, RawOutline, CANONICAL_ASCENDER,
+    CANONICAL_UPEM, HAN_ADVANCE_WIDTH, MIN_CONTOUR_AREA,
 };
 use llmfont_img::NormalizedSampleImage;
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,23 @@ impl GeometricVectorizer {
         &self.config
     }
 
+    /// Trace a grayscale bitmap directly to a `RawOutline` without fabricating preprocessing diagnostics.
+    pub fn vectorize_gray_bitmap(
+        &self,
+        bitmap: &GrayBitmap,
+        codepoint: char,
+    ) -> VecResult<RawOutline> {
+        self.trace_bitmaps_to_raw_outline(
+            bitmap.width,
+            bitmap.height,
+            bitmap,
+            bitmap,
+            codepoint,
+            "",
+            0,
+        )
+    }
+
     pub(crate) fn trace_to_raw_outline(
         &self,
         sample: &NormalizedSampleImage,
@@ -96,32 +113,51 @@ impl GeometricVectorizer {
         source_id: &str,
         rank: u32,
     ) -> VecResult<RawOutline> {
+        self.trace_bitmaps_to_raw_outline(
+            sample.width,
+            sample.height,
+            &sample.mask,
+            &sample.gray,
+            codepoint,
+            source_id,
+            rank,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_bitmaps_to_raw_outline(
+        &self,
+        width: u32,
+        height: u32,
+        mask: &GrayBitmap,
+        gray: &GrayBitmap,
+        codepoint: char,
+        source_id: &str,
+        rank: u32,
+    ) -> VecResult<RawOutline> {
         self.config.validate()?;
-        if sample.width == 0 || sample.height == 0 {
+        if width == 0 || height == 0 {
             return Err(VecError::SourceUnusable {
                 source_id: source_id.to_string(),
                 rank,
                 reason: "sample dimensions must be non-zero".into(),
             });
         }
-        let expected_len = (sample.width as usize)
-            .checked_mul(sample.height as usize)
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
             .ok_or_else(|| VecError::SourceUnusable {
                 source_id: source_id.to_string(),
                 rank,
                 reason: "sample dimensions overflow".into(),
             })?;
-        if sample.mask.width != sample.width
-            || sample.mask.height != sample.height
-            || sample.mask.pixels.len() != expected_len
-        {
+        if mask.width != width || mask.height != height || mask.pixels.len() != expected_len {
             return Err(VecError::SourceUnusable {
                 source_id: source_id.to_string(),
                 rank,
                 reason: "sample mask dimensions or buffer length mismatch".into(),
             });
         }
-        if !sample.is_usable() {
+        if mask.ink_count(128) == 0 {
             return Err(VecError::SourceUnusable {
                 source_id: source_id.to_string(),
                 rank,
@@ -129,12 +165,12 @@ impl GeometricVectorizer {
             });
         }
 
-        let field = build_scalar_field(sample, self.config.use_gray_subpixel);
-        let loops = trace_marching_squares(&field, sample.width as usize + 2, sample.height as usize + 2);
+        let field = build_scalar_field(width, height, mask, gray, self.config.use_gray_subpixel);
+        let loops = trace_marching_squares(&field, width as usize + 2, height as usize + 2);
 
         let min_area_upm = {
-            let sx = CANONICAL_UPEM / f64::from(sample.width);
-            let sy = CANONICAL_UPEM / f64::from(sample.height);
+            let sx = CANONICAL_UPEM / f64::from(width);
+            let sy = CANONICAL_UPEM / f64::from(height);
             (self.config.min_contour_area_px * sx * sy).max(MIN_CONTOUR_AREA)
         };
 
@@ -151,7 +187,7 @@ impl GeometricVectorizer {
             if segs_px.is_empty() {
                 continue;
             }
-            let contour = to_canonical_contour(&segs_px, sample.width, sample.height);
+            let contour = to_canonical_contour(&segs_px, width, height);
             if !contour.is_empty() && contour.signed_area().abs() > min_area_upm {
                 contours.push(contour);
             }
@@ -188,21 +224,26 @@ impl VectorizerBackend for GeometricVectorizer {
     }
 }
 
-fn build_scalar_field(sample: &NormalizedSampleImage, use_gray_subpixel: bool) -> Vec<f64> {
-    let w = sample.width as usize;
-    let h = sample.height as usize;
+fn build_scalar_field(
+    width: u32,
+    height: u32,
+    mask: &GrayBitmap,
+    gray: &GrayBitmap,
+    use_gray_subpixel: bool,
+) -> Vec<f64> {
+    let w = width as usize;
+    let h = height as usize;
     let gw = w + 2;
     let gh = h + 2;
 
     let gray_usable = use_gray_subpixel
-        && sample.gray.width == sample.width
-        && sample.gray.height == sample.height
-        && sample.gray.pixels.len() == w * h
-        && sample
-            .mask
+        && gray.width == width
+        && gray.height == height
+        && gray.pixels.len() == w * h
+        && mask
             .pixels
             .iter()
-            .zip(sample.gray.pixels.iter())
+            .zip(gray.pixels.iter())
             .any(|(&m, &g)| m >= 128 && g >= 200);
 
     let mut field = vec![0.0f64; gw * gh];
@@ -210,9 +251,9 @@ fn build_scalar_field(sample: &NormalizedSampleImage, use_gray_subpixel: bool) -
         let row_dst = (y + 1) * gw;
         let row_src = y * w;
         for x in 0..w {
-            let m = sample.mask.pixels[row_src + x];
+            let m = mask.pixels[row_src + x];
             let v = if gray_usable {
-                let g = f64::from(sample.gray.pixels[row_src + x]);
+                let g = f64::from(gray.pixels[row_src + x]);
                 if m >= 128 {
                     g.max(128.0)
                 } else {

@@ -24,17 +24,17 @@ pub struct CacheKeyInputs {
 }
 
 impl CacheKeyInputs {
-    /// Compute a canonical SHA-256 hex key invariant to upstream/model slice ordering.
+    /// Compute a canonical SHA-256 hex key preserving `upstream_hashes` order
+    /// (for ordered style/content reference slots) while remaining invariant to
+    /// `model_hashes` shard ordering.
     pub fn compute_key(&self) -> String {
-        let mut upstream = self.upstream_hashes.clone();
-        upstream.sort();
         let mut models = self.model_hashes.clone();
         models.sort();
 
         let mut hasher = Sha256::new();
-        hasher.update(b"llmfont-cache-key-v1\0");
+        hasher.update(b"llmfont-cache-key-v2\0");
         feed_str(&mut hasher, &self.input_hash);
-        feed_list(&mut hasher, &upstream);
+        feed_list(&mut hasher, &self.upstream_hashes);
         feed_list(&mut hasher, &models);
         feed_str(&mut hasher, &self.algorithm_version);
         feed_str(&mut hasher, &self.glyph_standard.to_string());

@@ -12,7 +12,9 @@ use llmfont_pathops::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VecError, VecResult};
+use crate::extractor::{SampleGlyphExtractor, StarVectorProvider};
 use crate::geometric::{GeometricConfig, GeometricVectorizer};
+use crate::hybrid::HybridPolicyConfig;
 
 /// Vectorization backend selection (`starvector` and `hybrid` arrive in Ticket 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -155,10 +157,12 @@ pub fn extract_sample_glyph(
 ) -> VecResult<SampleExtractionOutcome> {
     validate_config(config)?;
     match config.mode {
-        VectorizeMode::Geometric => {
-            let backend = GeometricVectorizer::new(config.geometric);
-            extract_sample_glyph_with_backend(codepoint, candidates, &backend, config)
-        }
+        VectorizeMode::Geometric => SampleGlyphExtractor::new(
+            config.clone(),
+            HybridPolicyConfig::default(),
+            StarVectorProvider::Disabled,
+        )?
+        .extract(codepoint, candidates),
         mode => Err(VecError::BackendUnavailable {
             mode,
             detail: "StarVector-8B backend is not configured in this build".into(),
@@ -176,6 +180,23 @@ pub fn extract_sample_glyph_with_backend(
     candidates: &[RankedSample],
     backend: &dyn VectorizerBackend,
     config: &VectorizeConfig,
+) -> VecResult<SampleExtractionOutcome> {
+    extract_sample_glyph_with_runner(codepoint, candidates, config, |sample, ch, sid, rank| {
+        vectorize_with_backend(sample, ch, sid, rank, backend, config)
+    })
+}
+
+/// Single shared ranked-candidate fallback loop used by `pipeline`, `hybrid`, and [`SampleGlyphExtractor`].
+pub(crate) fn extract_sample_glyph_with_runner(
+    codepoint: char,
+    candidates: &[RankedSample],
+    config: &VectorizeConfig,
+    mut run_candidate: impl FnMut(
+        &NormalizedSampleImage,
+        char,
+        &str,
+        u32,
+    ) -> VecResult<VectorizeResult>,
 ) -> VecResult<SampleExtractionOutcome> {
     validate_config(config)?;
     for cand in candidates {
@@ -199,14 +220,7 @@ pub fn extract_sample_glyph_with_backend(
                 cand.rank, cand.source_id
             ))
         })?;
-        match vectorize_with_backend(
-            &cand.normalized,
-            codepoint,
-            &cand.source_id,
-            rank,
-            backend,
-            config,
-        ) {
+        match run_candidate(&cand.normalized, codepoint, &cand.source_id, rank) {
             Ok(res) => {
                 if res.metrics.iou < config.min_iou {
                     failures.push(SampleAttemptFailure {
@@ -214,8 +228,8 @@ pub fn extract_sample_glyph_with_backend(
                         rank,
                         stage: FailureStage::QualityCheck,
                         reason: format!(
-                            "back-rendered IoU {:.4} below threshold {:.4}",
-                            res.metrics.iou, config.min_iou
+                            "back-rendered ({:?}) IoU {:.4} below threshold {:.4}",
+                            res.mode, res.metrics.iou, config.min_iou
                         ),
                     });
                     continue;

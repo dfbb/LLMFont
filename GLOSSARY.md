@@ -73,3 +73,7 @@ _Avoid_: Global fix, pipeline tweak
 **Local Glyph Repair**:
 A character-specific repair (targeted regeneration, skeleton-guided stroke correction, or component reassembly) applied to an individual defective **Canonical Glyph** after **Common Rule Fixes** are exhausted.
 _Avoid_: Manual fix, per-char patch
+
+**Repair Directive**:
+A declarative, character-specific repair instruction (targeted resampling, component reassembly, or brush fallback) issued by the **Quality Gate** to drive **Local Glyph Repair** on a **Hard Glyph**.
+_Avoid_: Repair action, fix command, retry config

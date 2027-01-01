@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use llmfont_mlx::{eval_all, Array, CheckpointArchive, DType, SafetensorsAsset};
+use llmfont_mlx::{eval_all, Array, DType, TensorSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{GenError, GenResult};
-use crate::weights::{validate_specs, SafetensorsRef, TensorSpec, WeightSource};
+use crate::weights::{load_array_from_source, validate_specs, TensorSpec};
 
 /// Configuration for `FlowVecFont-REF/XL` DiT Transformer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -377,16 +377,8 @@ pub struct FlowModel {
 }
 
 impl FlowModel {
-    pub fn from_checkpoint(archive: &mut CheckpointArchive, cfg: FlowConfig) -> GenResult<Self> {
-        Self::from_source(archive, cfg)
-    }
-
-    pub fn from_safetensors(asset: &SafetensorsAsset, cfg: FlowConfig) -> GenResult<Self> {
-        let mut wrapped = SafetensorsRef(asset);
-        Self::from_source(&mut wrapped, cfg)
-    }
-
-    fn from_source(source: &mut impl WeightSource, cfg: FlowConfig) -> GenResult<Self> {
+    /// Load `FlowModel` weights from any `llmfont_mlx::TensorSource` (`.ckpt`, `.safetensors`, or in-memory).
+    pub fn from_source(source: &mut dyn TensorSource, cfg: FlowConfig) -> GenResult<Self> {
         cfg.validate()?;
         let specs = expected_flow_specs(&cfg);
         validate_specs(source, &specs, None)?;
@@ -395,39 +387,39 @@ impl FlowModel {
         for i in 0..cfg.num_layers {
             let p = format!("model.blocks.{i}");
             blocks.push(FlowBlock {
-                norm1_w: source.load_array(&format!("{p}.norm1.linear.weight"))?,
-                norm1_b: source.load_array(&format!("{p}.norm1.linear.bias"))?,
-                to_q_w: source.load_array(&format!("{p}.attn1.to_q.weight"))?,
-                to_q_b: source.load_array(&format!("{p}.attn1.to_q.bias"))?,
-                to_k_w: source.load_array(&format!("{p}.attn1.to_k.weight"))?,
-                to_k_b: source.load_array(&format!("{p}.attn1.to_k.bias"))?,
-                to_v_w: source.load_array(&format!("{p}.attn1.to_v.weight"))?,
-                to_v_b: source.load_array(&format!("{p}.attn1.to_v.bias"))?,
-                to_out_w: source.load_array(&format!("{p}.attn1.to_out.0.weight"))?,
-                to_out_b: source.load_array(&format!("{p}.attn1.to_out.0.bias"))?,
-                ff0_w: source.load_array(&format!("{p}.ff.net.0.proj.weight"))?,
-                ff0_b: source.load_array(&format!("{p}.ff.net.0.proj.bias"))?,
-                ff2_w: source.load_array(&format!("{p}.ff.net.2.weight"))?,
-                ff2_b: source.load_array(&format!("{p}.ff.net.2.bias"))?,
+                norm1_w: load_array_from_source(source, &format!("{p}.norm1.linear.weight"))?,
+                norm1_b: load_array_from_source(source, &format!("{p}.norm1.linear.bias"))?,
+                to_q_w: load_array_from_source(source, &format!("{p}.attn1.to_q.weight"))?,
+                to_q_b: load_array_from_source(source, &format!("{p}.attn1.to_q.bias"))?,
+                to_k_w: load_array_from_source(source, &format!("{p}.attn1.to_k.weight"))?,
+                to_k_b: load_array_from_source(source, &format!("{p}.attn1.to_k.bias"))?,
+                to_v_w: load_array_from_source(source, &format!("{p}.attn1.to_v.weight"))?,
+                to_v_b: load_array_from_source(source, &format!("{p}.attn1.to_v.bias"))?,
+                to_out_w: load_array_from_source(source, &format!("{p}.attn1.to_out.0.weight"))?,
+                to_out_b: load_array_from_source(source, &format!("{p}.attn1.to_out.0.bias"))?,
+                ff0_w: load_array_from_source(source, &format!("{p}.ff.net.0.proj.weight"))?,
+                ff0_b: load_array_from_source(source, &format!("{p}.ff.net.0.proj.bias"))?,
+                ff2_w: load_array_from_source(source, &format!("{p}.ff.net.2.weight"))?,
+                ff2_b: load_array_from_source(source, &format!("{p}.ff.net.2.bias"))?,
             });
         }
 
         Ok(Self {
-            time_l1_w: source.load_array("model.time_embedding.linear_1.weight")?,
-            time_l1_b: source.load_array("model.time_embedding.linear_1.bias")?,
-            time_l2_w: source.load_array("model.time_embedding.linear_2.weight")?,
-            time_l2_b: source.load_array("model.time_embedding.linear_2.bias")?,
-            latent_emb_w: source.load_array("model.latent_embedding.weight")?,
-            latent_emb_b: source.load_array("model.latent_embedding.bias")?,
-            role_embedding: source.load_array("model.role_embedding")?,
-            reference_embedding: source.load_array("model.reference_embedding")?,
-            null_reference: source.load_array("model.null_reference")?,
-            position_embedding: source.load_array("model.position_embedding")?,
+            time_l1_w: load_array_from_source(source, "model.time_embedding.linear_1.weight")?,
+            time_l1_b: load_array_from_source(source, "model.time_embedding.linear_1.bias")?,
+            time_l2_w: load_array_from_source(source, "model.time_embedding.linear_2.weight")?,
+            time_l2_b: load_array_from_source(source, "model.time_embedding.linear_2.bias")?,
+            latent_emb_w: load_array_from_source(source, "model.latent_embedding.weight")?,
+            latent_emb_b: load_array_from_source(source, "model.latent_embedding.bias")?,
+            role_embedding: load_array_from_source(source, "model.role_embedding")?,
+            reference_embedding: load_array_from_source(source, "model.reference_embedding")?,
+            null_reference: load_array_from_source(source, "model.null_reference")?,
+            position_embedding: load_array_from_source(source, "model.position_embedding")?,
             blocks,
-            norm_out_w: source.load_array("model.norm_out.linear.weight")?,
-            norm_out_b: source.load_array("model.norm_out.linear.bias")?,
-            proj_w: source.load_array("model.projection.weight")?,
-            proj_b: source.load_array("model.projection.bias")?,
+            norm_out_w: load_array_from_source(source, "model.norm_out.linear.weight")?,
+            norm_out_b: load_array_from_source(source, "model.norm_out.linear.bias")?,
+            proj_w: load_array_from_source(source, "model.projection.weight")?,
+            proj_b: load_array_from_source(source, "model.projection.bias")?,
             cfg,
         })
     }

@@ -11,12 +11,14 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{atomic_write_bytes, sha256_file_streaming, temp_sibling_path, validate_sha256_hex};
 use crate::error::{CliError, CliResult};
-use crate::store::{AssetRecord, WorkspaceStore};
+use crate::session::WorkspaceSession;
+use crate::store::AssetRecord;
 
 pub const NOTO_ASSET_ID: &str = "noto:bundle";
 pub const GLYPHWIKI_ASSET_ID: &str = "glyphwiki:gbk-closure";
 pub const FLOWVECFONT_ASSET_ID: &str = "model:flowvecfont-ref-xl";
 pub const STARVECTOR_ASSET_ID: &str = "model:starvector-8b";
+pub const EXTENDED_VAE_ASSET_PREFIX: &str = "model:fvf-vae-ext:";
 #[cfg(feature = "fontdiffuser")]
 pub const FONTDIFFUSER_ASSET_PREFIX: &str = "model:fontdiffuser:";
 pub const OFFICIAL_NOTO_SOURCE_URL: &str =
@@ -155,7 +157,7 @@ impl AssetFetcher for ReqwestFetcher {
 
 /// Provision, SHA-256-verify, OFL-1.1-verify, and `cmap`-coverage-check the five Noto fallback assets.
 pub fn prepare_noto_bundle(
-    store: &mut WorkspaceStore,
+    session: &mut WorkspaceSession,
     assets_dir: Option<&Path>,
     noto_pins_path: Option<&Path>,
     offline: bool,
@@ -196,7 +198,7 @@ pub fn prepare_noto_bundle(
     })?;
     validate_pin_manifest(&pin_manifest)?;
 
-    let noto_dir = store.work_dir().join("assets").join("noto");
+    let noto_dir = session.work_dir().join("assets").join("noto");
     fs::create_dir_all(&noto_dir)?;
 
     let mut loaded_fonts = BTreeMap::new();
@@ -302,7 +304,7 @@ pub fn prepare_noto_bundle(
     let manifest_path = noto_dir.join("noto-manifest.json");
     atomic_write_bytes(&manifest_path, &manifest_bytes)?;
 
-    store.record_asset(&AssetRecord {
+    session.record_asset(&AssetRecord {
         asset_id: NOTO_ASSET_ID.into(),
         kind: "noto_bundle".into(),
         path: manifest_path.to_string_lossy().into_owned(),
@@ -324,7 +326,7 @@ pub fn prepare_noto_bundle(
 
 /// Compile and atomically cache the compact GlyphWiki GBK recursive-closure index.
 pub fn prepare_glyphwiki_index(
-    store: &mut WorkspaceStore,
+    session: &mut WorkspaceSession,
     dump_newest: &Path,
     dump_all_versions: Option<&Path>,
     charset: &TargetCharset,
@@ -358,7 +360,7 @@ pub fn prepare_glyphwiki_index(
         });
     }
 
-    let index_path = store
+    let index_path = session
         .work_dir()
         .join("assets")
         .join("glyphwiki")
@@ -371,7 +373,7 @@ pub fn prepare_glyphwiki_index(
     fs::rename(&tmp, &index_path)?;
 
     let (_, sha256) = sha256_file_streaming(&index_path)?;
-    store.record_asset(&AssetRecord {
+    session.record_asset(&AssetRecord {
         asset_id: GLYPHWIKI_ASSET_ID.into(),
         kind: "glyphwiki_index".into(),
         path: index_path.to_string_lossy().into_owned(),
@@ -399,11 +401,11 @@ pub fn prepare_glyphwiki_index(
 /// `FontDiffuser` `.pth` files are completely ignored unless compiled with `--features fontdiffuser`
 /// and explicitly passed.
 pub fn prepare_model_assets(
-    store: &mut WorkspaceStore,
+    session: &mut WorkspaceSession,
     paths: &ModelPaths,
 ) -> CliResult<ModelPrepareReport> {
     let mut report = ModelPrepareReport::default();
-    let st_cache = SafetensorsCache::new(store.work_dir().join("cache").join("safetensors"));
+    let st_cache = SafetensorsCache::new(session.work_dir().join("cache").join("safetensors"));
 
     if let Some(ckpt_path) = &paths.flowvecfont_ckpt {
         if !ckpt_path.is_file() {
@@ -413,7 +415,7 @@ pub fn prepare_model_assets(
             });
         }
         let cached = st_cache.ensure_checkpoint_cached(ckpt_path)?;
-        store.record_asset(&AssetRecord {
+        session.record_asset(&AssetRecord {
             asset_id: FLOWVECFONT_ASSET_ID.into(),
             kind: "model_safetensors_cache".into(),
             path: cached.path.to_string_lossy().into_owned(),
@@ -442,7 +444,7 @@ pub fn prepare_model_assets(
         let shard_count = asset.shard_count();
         let tensor_count = asset.tensor_names().len();
         let sha256 = compute_asset_hash(sv_dir)?;
-        store.record_asset(&AssetRecord {
+        session.record_asset(&AssetRecord {
             asset_id: STARVECTOR_ASSET_ID.into(),
             kind: "model_sharded_safetensors".into(),
             path: sv_dir.to_string_lossy().into_owned(),
@@ -482,7 +484,7 @@ pub fn prepare_model_assets(
                 .unwrap_or("ckpt")
                 .to_string();
             let cached = st_cache.ensure_checkpoint_cached(&p)?;
-            store.record_asset(&AssetRecord {
+            session.record_asset(&AssetRecord {
                 asset_id: format!("{FONTDIFFUSER_ASSET_PREFIX}{name}"),
                 kind: "model_fontdiffuser_opt_in".into(),
                 path: cached.path.to_string_lossy().into_owned(),
@@ -503,11 +505,11 @@ pub fn prepare_model_assets(
 
 /// Strictly verify the staged Noto bundle (manifest SHA-256, font SHA-256s, OFL-1.1, and cmap coverage).
 pub fn verify_and_load_noto_bundle(
-    store: &WorkspaceStore,
+    session: &WorkspaceSession,
     pairing: StylePairing,
     charset: &TargetCharset,
 ) -> CliResult<NotoBundle> {
-    let rec = store
+    let rec = session
         .get_asset(NOTO_ASSET_ID)?
         .ok_or_else(|| CliError::AssetVerification {
             asset: NOTO_ASSET_ID.into(),
@@ -575,13 +577,13 @@ pub fn verify_and_load_noto_bundle(
 
 /// Offline pre-flight checking Noto bundle, GlyphWiki index, and any registered active model assets.
 pub fn verify_offline_preflight(
-    store: &WorkspaceStore,
+    session: &WorkspaceSession,
     pairing: StylePairing,
     charset: &TargetCharset,
 ) -> CliResult<()> {
-    let _ = verify_and_load_noto_bundle(store, pairing, charset)?;
+    let _ = verify_and_load_noto_bundle(session, pairing, charset)?;
 
-    let gw_rec = store
+    let gw_rec = session
         .get_asset(GLYPHWIKI_ASSET_ID)?
         .ok_or_else(|| CliError::AssetVerification {
             asset: GLYPHWIKI_ASSET_ID.into(),
@@ -603,33 +605,27 @@ pub fn verify_offline_preflight(
     }
     let _ = GlyphWikiIndex::load_from_path(gw_path)?;
 
-    if let Some(fvf) = store.get_asset(FLOWVECFONT_ASSET_ID)? {
-        let p = Path::new(&fvf.path);
-        if !p.is_file() {
+    if let Some(fvf) = session.get_asset(FLOWVECFONT_ASSET_ID)? {
+        let st_cache = SafetensorsCache::new(session.work_dir().join("cache").join("safetensors"));
+        let status = st_cache.verify_cached(&fvf.sha256).map_err(|e| {
+            CliError::AssetVerification {
+                asset: FLOWVECFONT_ASSET_ID.into(),
+                reason: e.to_string(),
+            }
+        })?;
+        if status.path != Path::new(&fvf.path) {
             return Err(CliError::AssetVerification {
                 asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: format!("missing cached safetensors {}", p.display()),
+                reason: format!(
+                    "cached safetensors path mismatch (expected {}, got {})",
+                    fvf.path,
+                    status.path.display()
+                ),
             });
         }
-        let meta_path = p.with_file_name(format!("{}.meta.json", fvf.sha256));
-        if meta_path.is_file() {
-            let meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
-            if let Some(expected_sha) = meta_val.get("cache_sha256").and_then(|v| v.as_str()) {
-                let (_, actual_sha) = sha256_file_streaming(p)?;
-                if actual_sha != expected_sha {
-                    return Err(CliError::AssetVerification {
-                        asset: FLOWVECFONT_ASSET_ID.into(),
-                        reason: format!(
-                            "cached safetensors SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
-                        ),
-                    });
-                }
-            }
-        }
-        let _ = SafetensorsAsset::open(p)?;
     }
 
-    if let Some(sv) = store.get_asset(STARVECTOR_ASSET_ID)? {
+    if let Some(sv) = session.get_asset(STARVECTOR_ASSET_ID)? {
         let p = Path::new(&sv.path);
         let actual = compute_asset_hash(p)?;
         if actual != sv.sha256 {

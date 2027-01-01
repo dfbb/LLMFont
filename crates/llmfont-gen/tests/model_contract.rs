@@ -5,7 +5,7 @@ use llmfont_core::{
 };
 use llmfont_gen::{
     finalize_generated_outline, sincos_1d_pos_embed, timestep_sinusoidal_embedding,
-    validate_ref_xl_checkpoint, verify_pad_zero_invariant, FlowConfig,
+    validate_ref_xl_source, verify_pad_zero_invariant, FlowConfig,
     FlowMatchEulerDiscreteScheduler, FvfVaeConfig, GenError,
 };
 use llmfont_mlx::CheckpointArchive;
@@ -63,7 +63,7 @@ fn real_ref_xl_weights_and_position_embedding_match_contract_and_str_xl_is_rejec
     assert_eq!(flow_cfg, FlowConfig::default_ref_xl());
 
     // All 566/566 tensors validated, including zero-norm PAD row 0.
-    let report = validate_ref_xl_checkpoint(&mut ref_archive, &vae_cfg, &flow_cfg).unwrap();
+    let report = validate_ref_xl_source(&mut ref_archive, &vae_cfg, &flow_cfg).unwrap();
     assert_eq!(report.total_tensors, 566);
     assert_eq!(report.vae_tensors, 160);
     assert_eq!(report.flow_tensors, 406);
@@ -72,7 +72,7 @@ fn real_ref_xl_weights_and_position_embedding_match_contract_and_str_xl_is_rejec
     // Mismatched max_len (e.g., 512 without Stage 2 fine-tuned weights) must be rejected.
     let bad_vae = vae_cfg.with_max_len(512).unwrap();
     assert!(matches!(
-        validate_ref_xl_checkpoint(&mut ref_archive, &bad_vae, &flow_cfg),
+        validate_ref_xl_source(&mut ref_archive, &bad_vae, &flow_cfg),
         Err(GenError::WeightMismatch(_))
     ));
 
@@ -95,7 +95,7 @@ fn real_ref_xl_weights_and_position_embedding_match_contract_and_str_xl_is_rejec
     // FlowVecFont-STR/XL must be rejected explicitly (Out of Scope).
     let mut str_archive = CheckpointArchive::open(Path::new(STR_XL_CKPT)).unwrap();
     assert!(matches!(
-        validate_ref_xl_checkpoint(&mut str_archive, &vae_cfg, &flow_cfg),
+        validate_ref_xl_source(&mut str_archive, &vae_cfg, &flow_cfg),
         Err(GenError::UnsupportedModel(_))
     ));
 }

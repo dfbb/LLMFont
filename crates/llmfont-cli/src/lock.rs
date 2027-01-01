@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::{CliError, CliResult};
 
@@ -10,7 +10,6 @@ pub const LOCK_FILENAME: &str = "workspace.lock";
 #[derive(Debug)]
 pub struct WorkspaceLock {
     _file: File,
-    path: PathBuf,
 }
 
 impl WorkspaceLock {
@@ -26,13 +25,9 @@ impl WorkspaceLock {
             .truncate(false)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file, path }),
+            Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => Err(CliError::WorkspaceLocked { path }),
             Err(TryLockError::Error(err)) => Err(CliError::Io(err)),
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }

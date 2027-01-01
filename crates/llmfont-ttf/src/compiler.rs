@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use font_types::{Fixed, LongDateTime, NameId, Tag, Version16Dot16};
 use llmfont_core::{
-    CanonicalGlyph, TargetCharset, CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM,
+    CanonicalGlyph, GlyphProvenance, TargetCharset, CANONICAL_ASCENDER, CANONICAL_DESCENDER,
+    CANONICAL_UPEM,
 };
+use llmfont_pathops::CleanupConfig;
 use read_fonts::tables::glyf::CurvePoint;
 use serde::{Deserialize, Serialize};
 use write_fonts::tables::cmap::{Cmap, CmapSubtable, EncodingRecord, PlatformId, SequentialMapGroup};
@@ -24,7 +26,7 @@ use write_fonts::FontBuilder;
 
 use crate::cu2qu::{convert_glyph_to_quad, QuadContour};
 use crate::error::{TtfError, TtfResult};
-use crate::noto::FallbackGlyphSource;
+use crate::noto::{FallbackGlyphSource, NotoBundle, StylePairing, TargetStyleMetrics};
 use crate::verify::{verify_ttf_bytes, verify_ttf_file, ReadbackExpectations, ReadbackReport};
 
 static TMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -114,6 +116,42 @@ impl Default for CompileOptions {
     }
 }
 
+/// High-level delivery options controlling metadata, Noto pairing, subset policy,
+/// cleanup, `cu2qu`, and binary read-back verification.
+///
+/// The CP936 euro flag (`963` vs `964` Fallback Symbols) is derived directly from
+/// the supplied `TargetCharset` so it cannot drift from compiled coverage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeliveryOptions {
+    pub metadata: FontMetadata,
+    pub post_format: PostTableFormat,
+    pub include_legacy_pua_aliases: bool,
+    pub noto_pairing: Option<StylePairing>,
+    pub allow_subset: bool,
+    pub cleanup_config: CleanupConfig,
+    pub cu2qu_max_error: f64,
+    pub verify_readback: bool,
+    pub sample_iou_threshold: f64,
+    pub sample_raster_size: u32,
+}
+
+impl Default for DeliveryOptions {
+    fn default() -> Self {
+        Self {
+            metadata: FontMetadata::default(),
+            post_format: PostTableFormat::Version3,
+            include_legacy_pua_aliases: true,
+            noto_pairing: None,
+            allow_subset: false,
+            cleanup_config: CleanupConfig::default(),
+            cu2qu_max_error: 1.0,
+            verify_readback: true,
+            sample_iou_threshold: 0.95,
+            sample_raster_size: 128,
+        }
+    }
+}
+
 /// Compiled `.ttf` binary alongside structural summary and verification report.
 #[derive(Debug, Clone)]
 pub struct CompiledFont {
@@ -125,6 +163,136 @@ pub struct CompiledFont {
     pub glyph_id_map: BTreeMap<char, u16>,
     pub fallback_sources: Vec<FallbackGlyphSource>,
     pub report: ReadbackReport,
+}
+
+/// Assemble Han glyphs, style-matched Noto Fallback Symbols, provenance checks,
+/// `cu2qu` conversion, TrueType compilation, and read-back verification into bytes.
+///
+/// `confirmed_sample_codepoints` is required (non-optional); pass an empty set
+/// only when the workspace genuinely contains zero Sample Glyphs.
+pub fn deliver_ttf_bytes(
+    han_glyphs: &[CanonicalGlyph],
+    confirmed_sample_codepoints: &BTreeSet<char>,
+    noto_bundle: &NotoBundle,
+    charset: &TargetCharset,
+    options: &DeliveryOptions,
+) -> TtfResult<CompiledFont> {
+    deliver_inner(
+        han_glyphs,
+        confirmed_sample_codepoints,
+        noto_bundle,
+        charset,
+        options,
+        None,
+    )
+}
+
+/// Assemble and atomically deliver a verified `.ttf` file via sibling temp file,
+/// on-disk `verify_ttf_file`, and atomic rename (cleaning the temp file on error).
+///
+/// `confirmed_sample_codepoints` is required (non-optional); pass an empty set
+/// only when the workspace genuinely contains zero Sample Glyphs.
+pub fn deliver_ttf_to_file(
+    path: impl AsRef<Path>,
+    han_glyphs: &[CanonicalGlyph],
+    confirmed_sample_codepoints: &BTreeSet<char>,
+    noto_bundle: &NotoBundle,
+    charset: &TargetCharset,
+    options: &DeliveryOptions,
+) -> TtfResult<CompiledFont> {
+    deliver_inner(
+        han_glyphs,
+        confirmed_sample_codepoints,
+        noto_bundle,
+        charset,
+        options,
+        Some(path.as_ref()),
+    )
+}
+
+fn deliver_inner(
+    han_glyphs: &[CanonicalGlyph],
+    confirmed_sample_codepoints: &BTreeSet<char>,
+    noto_bundle: &NotoBundle,
+    charset: &TargetCharset,
+    options: &DeliveryOptions,
+    write_path: Option<&Path>,
+) -> TtfResult<CompiledFont> {
+    let mut compile_opts = CompileOptions {
+        metadata: options.metadata.clone(),
+        post_format: options.post_format,
+        include_legacy_pua_aliases: options.include_legacy_pua_aliases,
+        cu2qu_max_error: options.cu2qu_max_error,
+        verify_readback: options.verify_readback,
+        sample_iou_threshold: options.sample_iou_threshold,
+        sample_raster_size: options.sample_raster_size,
+        confirmed_sample_codepoints: Some(confirmed_sample_codepoints.iter().copied().collect()),
+        fallback_sources: Vec::new(),
+    };
+    validate_options(&compile_opts)?;
+
+    if han_glyphs.is_empty() {
+        return Err(TtfError::Build(
+            "cannot deliver font with zero Han glyphs".into(),
+        ));
+    }
+
+    let mut han_cps = HashSet::with_capacity(han_glyphs.len());
+    let mut actual_samples = BTreeSet::new();
+    for g in han_glyphs {
+        let ch = g.codepoint();
+        if charset.is_han(ch) && matches!(g.provenance(), GlyphProvenance::NotoFallback) {
+            return Err(TtfError::HanNotoForbidden { codepoint: ch });
+        }
+        if !han_cps.insert(ch) {
+            return Err(TtfError::DuplicateCodepoint { codepoint: ch });
+        }
+        if matches!(g.provenance(), GlyphProvenance::SampleGlyph { .. }) {
+            actual_samples.insert(ch);
+        }
+    }
+
+    if !options.allow_subset {
+        for &ch in charset.han_chars() {
+            if !han_cps.contains(&ch) {
+                return Err(TtfError::MissingCodepoint { codepoint: ch });
+            }
+        }
+    }
+
+    if actual_samples != *confirmed_sample_codepoints {
+        return Err(TtfError::Verification(format!(
+            "Sample Glyph identity mismatch: expected {} confirmed sample(s), found {}",
+            confirmed_sample_codepoints.len(),
+            actual_samples.len()
+        )));
+    }
+
+    let style_metrics = if han_glyphs.iter().any(|g| !g.contours().is_empty()) {
+        TargetStyleMetrics::from_han_glyphs(han_glyphs)?
+    } else {
+        TargetStyleMetrics::default_1000_upm()
+    };
+    let pairing = options.noto_pairing.unwrap_or_else(|| noto_bundle.pairing());
+    let (fallback_glyphs, fallback_sources) = noto_bundle.materialize_fallbacks_with_pairing(
+        pairing,
+        charset,
+        &style_metrics,
+        &options.cleanup_config,
+    )?;
+
+    let mut all_glyphs = Vec::with_capacity(han_glyphs.len() + fallback_glyphs.len());
+    all_glyphs.extend(han_glyphs.iter().cloned());
+    all_glyphs.extend(fallback_glyphs);
+
+    compile_opts.fallback_sources = fallback_sources;
+    compile_inner(
+        &all_glyphs,
+        charset,
+        &compile_opts,
+        !options.allow_subset,
+        write_path,
+    )
 }
 
 /// Compile a complete **Target Charset** (all 21,003 Han Characters + 963/964 Fallback Symbols)

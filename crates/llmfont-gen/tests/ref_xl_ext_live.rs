@@ -9,7 +9,7 @@ use llmfont_core::{
 };
 use llmfont_gen::{
     build_kangxi_training_split, encode_outline, load_kangxi_excluded_codepoints,
-    load_production_vae_from_safetensors, load_vae_training_checkpoint, promote_extended_vae,
+    load_production_vae, load_vae_training_checkpoint, promote_extended_vae,
     run_promotion_gate_live, save_vae_training_checkpoint, train_vae_step, CodecConfig,
     ContentRefSlot, ContentRefSource, ContentReferenceSet, FlowConfig, FlowModel, FvfVae,
     FvfVaeConfig, GenError, PromotionGateThresholds, SamplingConfig, SelectedStyleReference,
@@ -50,7 +50,7 @@ fn rect_glyph(ch: char, x0: f64, y0: f64, x1: f64, y1: f64) -> CanonicalGlyph {
 fn vae_512_finetune_step_and_checkpoint_resume_are_equivalent() {
     let mut archive = CheckpointArchive::open(Path::new(REF_XL_CKPT)).unwrap();
     let vae_256_cfg = FvfVaeConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
-    let base_vae = FvfVae::from_checkpoint(&mut archive, vae_256_cfg).unwrap();
+    let base_vae = FvfVae::from_source(&mut archive, vae_256_cfg).unwrap();
 
     let kangxi = KangxiSvgIndex::from_dataset_root(Path::new(KANGXI_ROOT)).unwrap();
     let excl = load_kangxi_excluded_codepoints(Path::new(KANGXI_ROOT)).unwrap();
@@ -170,9 +170,9 @@ fn vae_512_finetune_step_and_checkpoint_resume_are_equivalent() {
     .unwrap();
 
     // Production loader MUST reject un-promoted extended candidate.
-    let cand_asset = SafetensorsAsset::open(&paths.weights_path).unwrap();
+    let mut cand_asset = SafetensorsAsset::open(&paths.weights_path).unwrap();
     assert!(matches!(
-        load_production_vae_from_safetensors(&cand_asset, *vae_res.config()),
+        load_production_vae(&mut cand_asset, *vae_res.config()),
         Err(GenError::WeightMismatch(_))
     ));
     // Runtime loader MUST reject mismatched max_len=1024.
@@ -212,8 +212,8 @@ fn vae_512_frozen_flow_promotion_gate_runs_live_on_m5_max() {
     let mut archive = CheckpointArchive::open(Path::new(REF_XL_CKPT)).unwrap();
     let vae_256_cfg = FvfVaeConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
     let flow_cfg = FlowConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
-    let base_vae = FvfVae::from_checkpoint(&mut archive, vae_256_cfg).unwrap();
-    let flow = FlowModel::from_checkpoint(&mut archive, flow_cfg).unwrap();
+    let base_vae = FvfVae::from_source(&mut archive, vae_256_cfg).unwrap();
+    let flow = FlowModel::from_source(&mut archive, flow_cfg).unwrap();
     let cand_vae = base_vae.extend_max_len(512).unwrap();
 
     let kangxi = KangxiSvgIndex::from_dataset_root(Path::new(KANGXI_ROOT)).unwrap();

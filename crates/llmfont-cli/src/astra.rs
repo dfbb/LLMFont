@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,13 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use llmfont_qa::{
-    astra_response_schema, parse_astra_response_for_codepoints, AstraPurpose as QaAstraPurpose,
-    AstraReviewOutcome, AstraReviewRequest, AstraReviewer, AstraVerdict, QaError, QaResult,
+    astra_response_schema, parse_astra_response_for_codepoints, AstraPurpose, AstraReviewOutcome,
+    AstraReviewRequest, AstraReviewer, AstraVerdict, QaError, QaResult,
 };
 use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, CliResult};
-use crate::store::{AstraAuditStatus, AstraPurpose, WorkspaceStore};
+use crate::session::WorkspaceSession;
+use crate::store::AstraAuditStatus;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -108,8 +110,8 @@ pub fn build_codex_args(
 /// Build a concise prompt requesting strictly schema-compliant JSON diagnosis.
 pub fn build_codex_prompt(request: &AstraReviewRequest) -> String {
     let purpose = match request.purpose {
-        QaAstraPurpose::AlgorithmicValidation => "algorithmic_validation",
-        QaAstraPurpose::HardGlyph => "hard_glyph",
+        AstraPurpose::AlgorithmicValidation => "algorithmic_validation",
+        AstraPurpose::HardGlyph => "hard_glyph",
     };
     let cps: Vec<String> = request
         .codepoints
@@ -126,30 +128,39 @@ pub fn build_codex_prompt(request: &AstraReviewRequest) -> String {
     )
 }
 
-fn to_store_purpose(p: QaAstraPurpose) -> AstraPurpose {
-    match p {
-        QaAstraPurpose::AlgorithmicValidation => AstraPurpose::AlgorithmicValidation,
-        QaAstraPurpose::HardGlyph => AstraPurpose::HardGlyph,
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexTransportRequest {
+    pub model_id: String,
+    pub prompt: String,
+    pub contact_sheet_png: Vec<u8>,
+    pub output_schema: serde_json::Value,
+    pub tmp_root: PathBuf,
 }
 
-fn verdict_str(v: AstraVerdict) -> &'static str {
-    match v {
-        AstraVerdict::Pass => "pass",
-        AstraVerdict::Defect => "defect",
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexTransportOutput {
+    ResponseJson(String),
+    Failed {
+        status: AstraAuditStatus,
+        message: String,
+    },
 }
 
-/// Sole subprocess adapter permitted in `llmfont-cli`: wraps `codex exec -m gpt-6.3-astra`
-/// with crash-safe non-refundable SQLite budget reservations and committed diagnosis reuse.
-pub struct CodexAstraAdapter<'a> {
-    store: &'a mut WorkspaceStore,
+/// Narrow transport seam isolating `codex exec` subprocess mechanics from budgeting,
+/// memoization, provenance gating, and JSON validation.
+pub trait CodexTransport {
+    fn invoke(&mut self, request: &CodexTransportRequest) -> CliResult<CodexTransportOutput>;
+}
+
+/// Sole subprocess adapter permitted in `llmfont-cli`: spawns `codex exec -m <model>`
+/// with stderr redirected to `tmp/stderr.log` and bounded timeout polling.
+pub struct SubprocessCodexAdapter {
     config: CodexAstraConfig,
 }
 
-impl<'a> CodexAstraAdapter<'a> {
-    pub fn new(store: &'a mut WorkspaceStore, config: CodexAstraConfig) -> Self {
-        Self { store, config }
+impl SubprocessCodexAdapter {
+    pub fn new(config: CodexAstraConfig) -> Self {
+        Self { config }
     }
 
     pub fn config(&self) -> &CodexAstraConfig {
@@ -157,63 +168,15 @@ impl<'a> CodexAstraAdapter<'a> {
     }
 }
 
-impl AstraReviewer for CodexAstraAdapter<'_> {
-    fn review(&mut self, request: &AstraReviewRequest) -> QaResult<AstraReviewOutcome> {
-        let model_id = validate_astra_model(&self.config.model_id)
-            .map_err(|e| QaError::InvalidInput(e.to_string()))?
-            .to_string();
-        let store_purpose = to_store_purpose(request.purpose);
-        let sheet_sha256 = hex::encode(Sha256::digest(&request.contact_sheet_png));
-
-        // Reuse committed structured diagnoses ONLY when (purpose, codepoints, contact_sheet_sha256) match.
-        if let Some(prev) = self
-            .store
-            .find_committed_astra_audit(store_purpose, &request.codepoints, &sheet_sha256)
-            .map_err(|e| QaError::AstraInvocation(e.to_string()))?
-        {
-            if let Some(raw_json) = prev.response_json {
-                if let Ok(report) =
-                    parse_astra_response_for_codepoints(&raw_json, &request.codepoints)
-                {
-                    return Ok(AstraReviewOutcome::Report(report));
-                }
-            }
-        }
-
-        if self.config.offline {
-            return Ok(AstraReviewOutcome::OfflineBypass {
-                reason: "--offline forbids spawning codex".into(),
-            });
-        }
-
-        // Durable non-refundable reservation MUST commit BEFORE spawning `codex`.
-        let audit_id = match self.store.reserve_astra_call_with_model_and_sheet(
-            store_purpose,
-            &request.codepoints,
-            &model_id,
-            Some(&sheet_sha256),
-            request.context_note.as_deref().unwrap_or(""),
-        ) {
-            Ok(id) => id,
-            Err(CliError::AstraBudgetExhausted { max, reserved }) => {
-                return Ok(AstraReviewOutcome::OfflineBypass {
-                    reason: format!("Astra budget exhausted ({reserved}/{max})"),
-                });
-            }
-            Err(err) => return Err(QaError::AstraInvocation(err.to_string())),
-        };
-
-        let tmp_root = self.store.work_dir().join("tmp");
-        let tmp = match StagingDir::create(&tmp_root) {
+impl CodexTransport for SubprocessCodexAdapter {
+    fn invoke(&mut self, request: &CodexTransportRequest) -> CliResult<CodexTransportOutput> {
+        let model_id = validate_astra_model(&request.model_id)?.to_string();
+        let tmp = match StagingDir::create(&request.tmp_root) {
             Ok(d) => d,
             Err(e) => {
-                let _ = self.store.fail_astra_audit(
-                    audit_id,
-                    AstraAuditStatus::Failed,
-                    &format!("staging dir error: {e}"),
-                );
-                return Ok(AstraReviewOutcome::OfflineBypass {
-                    reason: format!("Astra staging dir failure: {e}"),
+                return Ok(CodexTransportOutput::Failed {
+                    status: AstraAuditStatus::Failed,
+                    message: format!("staging dir error: {e}"),
                 });
             }
         };
@@ -224,33 +187,33 @@ impl AstraReviewer for CodexAstraAdapter<'_> {
 
         let write_inputs = (|| -> std::io::Result<()> {
             fs::write(&sheet_path, &request.contact_sheet_png)?;
-            let schema_bytes = serde_json::to_vec_pretty(&astra_response_schema())
+            let schema_bytes = serde_json::to_vec_pretty(&request.output_schema)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             fs::write(&schema_path, schema_bytes)?;
             Ok(())
         })();
         if let Err(e) = write_inputs {
-            let msg = format!("failed staging codex inputs: {e}");
-            let _ = self
-                .store
-                .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
-            return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
+            return Ok(CodexTransportOutput::Failed {
+                status: AstraAuditStatus::Failed,
+                message: format!("failed staging codex inputs: {e}"),
+            });
         }
 
         let stderr_file = match File::create(&stderr_path) {
             Ok(f) => f,
             Err(e) => {
-                let msg = format!("failed creating stderr log: {e}");
-                let _ = self
-                    .store
-                    .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
-                return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
+                return Ok(CodexTransportOutput::Failed {
+                    status: AstraAuditStatus::Failed,
+                    message: format!("failed creating stderr log: {e}"),
+                });
             }
         };
 
-        let argv = build_codex_args(&self.config, &sheet_path, &schema_path, &out_path)
-            .map_err(|e| QaError::InvalidInput(e.to_string()))?;
-        let prompt = build_codex_prompt(request);
+        let argv_cfg = CodexAstraConfig {
+            model_id,
+            ..self.config.clone()
+        };
+        let argv = build_codex_args(&argv_cfg, &sheet_path, &schema_path, &out_path)?;
 
         let mut child = match Command::new(&self.config.codex_bin)
             .args(&argv)
@@ -261,16 +224,15 @@ impl AstraReviewer for CodexAstraAdapter<'_> {
         {
             Ok(c) => c,
             Err(e) => {
-                let msg = format!("failed spawning `{}`: {e}", self.config.codex_bin.display());
-                let _ = self
-                    .store
-                    .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
-                return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
+                return Ok(CodexTransportOutput::Failed {
+                    status: AstraAuditStatus::Failed,
+                    message: format!("failed spawning `{}`: {e}", self.config.codex_bin.display()),
+                });
             }
         };
 
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes());
+            let _ = stdin.write_all(request.prompt.as_bytes());
         }
 
         let deadline = Instant::now() + self.config.timeout;
@@ -286,11 +248,10 @@ impl AstraReviewer for CodexAstraAdapter<'_> {
                     thread::sleep(Duration::from_millis(15));
                 }
                 Err(e) => {
-                    let msg = format!("wait error: {e}");
-                    let _ = self
-                        .store
-                        .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
-                    return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
+                    return Ok(CodexTransportOutput::Failed {
+                        status: AstraAuditStatus::Failed,
+                        message: format!("wait error: {e}"),
+                    });
                 }
             }
         };
@@ -298,36 +259,212 @@ impl AstraReviewer for CodexAstraAdapter<'_> {
         let exit_status = match status {
             Ok(st) => st,
             Err(()) => {
-                let msg = format!("codex timed out after {:?}", self.config.timeout);
-                let _ = self
-                    .store
-                    .fail_astra_audit(audit_id, AstraAuditStatus::Timeout, &msg);
-                return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
+                return Ok(CodexTransportOutput::Failed {
+                    status: AstraAuditStatus::Timeout,
+                    message: format!("codex timed out after {:?}", self.config.timeout),
+                });
             }
         };
 
         if !exit_status.success() {
             let raw_err = fs::read_to_string(&stderr_path).unwrap_or_default();
             let detail = raw_err.trim();
-            let msg = if detail.is_empty() {
+            let message = if detail.is_empty() {
                 format!("codex exited with status {exit_status}")
             } else {
-                let capped = &detail[..detail.len().min(2048)];
-                format!("codex exited with status {exit_status}: {capped}")
+                let mut end = detail.len().min(2048);
+                while !detail.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("codex exited with status {exit_status}: {}", &detail[..end])
             };
-            let _ = self
-                .store
-                .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
-            return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
+            return Ok(CodexTransportOutput::Failed {
+                status: AstraAuditStatus::Failed,
+                message,
+            });
         }
 
-        let raw_json = match fs::read_to_string(&out_path) {
-            Ok(s) => s,
-            Err(e) => {
-                let msg = format!("missing codex output JSON: {e}");
+        match fs::read_to_string(&out_path) {
+            Ok(raw_json) => Ok(CodexTransportOutput::ResponseJson(raw_json)),
+            Err(e) => Ok(CodexTransportOutput::Failed {
+                status: AstraAuditStatus::InvalidResponse,
+                message: format!("missing codex output JSON: {e}"),
+            }),
+        }
+    }
+}
+
+/// Deterministic in-memory [`CodexTransport`] test adapter (zero subprocess spawning).
+#[derive(Debug, Default)]
+pub struct MockCodexAdapter {
+    responses: VecDeque<CodexTransportOutput>,
+    recorded_requests: Vec<CodexTransportRequest>,
+}
+
+impl MockCodexAdapter {
+    pub fn new(responses: impl IntoIterator<Item = CodexTransportOutput>) -> Self {
+        Self {
+            responses: responses.into_iter().collect(),
+            recorded_requests: Vec::new(),
+        }
+    }
+
+    pub fn push_response(&mut self, output: CodexTransportOutput) {
+        self.responses.push_back(output);
+    }
+
+    pub fn recorded_requests(&self) -> &[CodexTransportRequest] {
+        &self.recorded_requests
+    }
+
+    pub fn invoke_count(&self) -> usize {
+        self.recorded_requests.len()
+    }
+}
+
+impl CodexTransport for MockCodexAdapter {
+    fn invoke(&mut self, request: &CodexTransportRequest) -> CliResult<CodexTransportOutput> {
+        self.recorded_requests.push(request.clone());
+        Ok(self.responses.pop_front().unwrap_or_else(|| {
+            CodexTransportOutput::Failed {
+                status: AstraAuditStatus::Failed,
+                message: "MockCodexAdapter queue exhausted".into(),
+            }
+        }))
+    }
+}
+
+fn verdict_str(v: AstraVerdict) -> &'static str {
+    match v {
+        AstraVerdict::Pass => "pass",
+        AstraVerdict::Defect => "defect",
+    }
+}
+
+/// Deep Astra Quality Gate owning provenance exclusion checks, `(purpose, codepoints,
+/// contact_sheet_sha256)` memoization, `--offline` bypass, non-refundable SQLite budget
+/// reservation, and response codepoint validation over a narrow [`CodexTransport`].
+pub struct BudgetedAstraGate<'a> {
+    session: &'a mut WorkspaceSession,
+    transport: &'a mut dyn CodexTransport,
+    model_id: String,
+    offline: bool,
+}
+
+impl<'a> BudgetedAstraGate<'a> {
+    pub fn new(
+        session: &'a mut WorkspaceSession,
+        transport: &'a mut dyn CodexTransport,
+        model_id: impl Into<String>,
+        offline: bool,
+    ) -> CliResult<Self> {
+        let model_id = validate_astra_model(&model_id.into())?.to_string();
+        Ok(Self {
+            session,
+            transport,
+            model_id,
+            offline,
+        })
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn offline(&self) -> bool {
+        self.offline
+    }
+}
+
+impl AstraReviewer for BudgetedAstraGate<'_> {
+    fn review(&mut self, request: &AstraReviewRequest) -> QaResult<AstraReviewOutcome> {
+        let confirmed_samples = self
+            .session
+            .confirmed_sample_codepoints()
+            .map_err(|e| QaError::AstraInvocation(e.to_string()))?;
+        for &ch in &request.codepoints {
+            if confirmed_samples.contains(&ch) {
+                return Err(QaError::SampleGlyphImmutable {
+                    codepoint: ch,
+                    reason: "confirmed SampleGlyph cannot be routed to Astra".into(),
+                });
+            }
+        }
+        if request.purpose == AstraPurpose::AlgorithmicValidation {
+            let cleared_routine = self
+                .session
+                .cleared_routine_codepoints()
+                .map_err(|e| QaError::AstraInvocation(e.to_string()))?;
+            for &ch in &request.codepoints {
+                if cleared_routine.contains(&ch) {
+                    return Err(QaError::RoutineGlyphEscalationBlocked {
+                        codepoint: ch,
+                        reason: "already-cleared RoutineGlyph cannot be routed to Astra validation"
+                            .into(),
+                    });
+                }
+            }
+        }
+
+        let sheet_sha256 = hex::encode(Sha256::digest(&request.contact_sheet_png));
+
+        // Reuse committed structured diagnoses ONLY when (purpose, codepoints, contact_sheet_sha256) match.
+        if let Some(prev) = self
+            .session
+            .find_committed_astra_audit(request.purpose, &request.codepoints, &sheet_sha256)
+            .map_err(|e| QaError::AstraInvocation(e.to_string()))?
+        {
+            if let Some(raw_json) = prev.response_json {
+                if let Ok(report) =
+                    parse_astra_response_for_codepoints(&raw_json, &request.codepoints)
+                {
+                    return Ok(AstraReviewOutcome::Report(report));
+                }
+            }
+        }
+
+        if self.offline {
+            return Ok(AstraReviewOutcome::OfflineBypass {
+                reason: "--offline forbids invoking Astra transport".into(),
+            });
+        }
+
+        // Durable non-refundable reservation MUST commit BEFORE invoking transport.
+        let audit_id = match self.session.reserve_astra_call(
+            request.purpose,
+            &request.codepoints,
+            &self.model_id,
+            Some(&sheet_sha256),
+            request.context_note.as_deref().unwrap_or(""),
+        ) {
+            Ok(id) => id,
+            Err(CliError::AstraBudgetExhausted { max, reserved }) => {
+                return Ok(AstraReviewOutcome::OfflineBypass {
+                    reason: format!("Astra budget exhausted ({reserved}/{max})"),
+                });
+            }
+            Err(err) => return Err(QaError::AstraInvocation(err.to_string())),
+        };
+
+        let transport_req = CodexTransportRequest {
+            model_id: self.model_id.clone(),
+            prompt: build_codex_prompt(request),
+            contact_sheet_png: request.contact_sheet_png.clone(),
+            output_schema: astra_response_schema(),
+            tmp_root: self.session.work_dir().join("tmp"),
+        };
+
+        let raw_json = match self.transport.invoke(&transport_req) {
+            Ok(CodexTransportOutput::ResponseJson(json)) => json,
+            Ok(CodexTransportOutput::Failed { status, message }) => {
+                let _ = self.session.fail_astra_audit(audit_id, status, &message);
+                return Ok(AstraReviewOutcome::OfflineBypass { reason: message });
+            }
+            Err(err) => {
+                let msg = err.to_string();
                 let _ = self
-                    .store
-                    .fail_astra_audit(audit_id, AstraAuditStatus::InvalidResponse, &msg);
+                    .session
+                    .fail_astra_audit(audit_id, AstraAuditStatus::Failed, &msg);
                 return Ok(AstraReviewOutcome::OfflineBypass { reason: msg });
             }
         };
@@ -340,16 +477,18 @@ impl AstraReviewer for CodexAstraAdapter<'_> {
                 } else {
                     "defect_reported"
                 };
-                self.store
-                    .commit_astra_audit_with_verdict(audit_id, &raw_json, v, disp)
+                self.session
+                    .commit_astra_audit(audit_id, &raw_json, v, disp)
                     .map_err(|e| QaError::AstraInvocation(e.to_string()))?;
                 Ok(AstraReviewOutcome::Report(report))
             }
             Err(e) => {
                 let msg = format!("invalid Astra JSON response: {e}");
-                let _ = self
-                    .store
-                    .fail_astra_audit(audit_id, AstraAuditStatus::InvalidResponse, &msg);
+                let _ = self.session.fail_astra_audit(
+                    audit_id,
+                    AstraAuditStatus::InvalidResponse,
+                    &msg,
+                );
                 Ok(AstraReviewOutcome::OfflineBypass { reason: msg })
             }
         }

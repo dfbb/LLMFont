@@ -229,7 +229,15 @@ impl NotoBundle {
         &self,
         charset: &TargetCharset,
     ) -> TtfResult<Vec<(char, NotoFontSlot)>> {
-        let order = self.pairing.fallback_order();
+        self.verify_fallback_coverage_with_pairing(self.pairing, charset)
+    }
+
+    pub(crate) fn verify_fallback_coverage_with_pairing(
+        &self,
+        pairing: StylePairing,
+        charset: &TargetCharset,
+    ) -> TtfResult<Vec<(char, NotoFontSlot)>> {
+        let order = pairing.fallback_order();
         let mut assignments = Vec::with_capacity(charset.fallback_chars().len());
         let mut missing = Vec::new();
         for &ch in charset.fallback_chars() {
@@ -285,8 +293,18 @@ impl NotoBundle {
         style: &TargetStyleMetrics,
         cleanup_config: &CleanupConfig,
     ) -> TtfResult<(Vec<CanonicalGlyph>, Vec<FallbackGlyphSource>)> {
+        self.materialize_fallbacks_with_pairing(self.pairing, charset, style, cleanup_config)
+    }
+
+    pub(crate) fn materialize_fallbacks_with_pairing(
+        &self,
+        pairing: StylePairing,
+        charset: &TargetCharset,
+        style: &TargetStyleMetrics,
+        cleanup_config: &CleanupConfig,
+    ) -> TtfResult<(Vec<CanonicalGlyph>, Vec<FallbackGlyphSource>)> {
         style.validate()?;
-        let assignments = self.verify_fallback_coverage(charset)?;
+        let assignments = self.verify_fallback_coverage_with_pairing(pairing, charset)?;
 
         let mut slot_densities = BTreeMap::new();
         for &(_, slot) in &assignments {

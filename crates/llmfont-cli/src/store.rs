@@ -1,9 +1,11 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use llmfont_core::{CanonicalGlyph, TargetCharset};
 use llmfont_kage::GlyphStandard;
+use llmfont_qa::AstraPurpose;
+use llmfont_ttf::StylePairing;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -115,46 +117,69 @@ fn is_valid_transition(path: GlyphPath, from: GlyphStage, to: GlyphStage) -> boo
     )
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceOverrides {
+    pub glyph_standard: Option<GlyphStandard>,
+    /// `None` inherits the persisted flag (defaulting to `false` on new workspaces).
+    pub include_cp936_euro: Option<bool>,
+    /// `None` inherits the persisted pairing (defaulting to `StylePairing::Serif` on new workspaces).
+    pub noto_pairing: Option<StylePairing>,
+    pub common_rule_version: Option<String>,
+    pub algorithm_version: Option<String>,
+    /// `None` preserves existing `max_calls` (defaulting to 20 on new workspaces).
+    /// `reserved_calls` is never reset.
+    pub max_astra_calls: Option<u64>,
+    pub astra_model: Option<String>,
+    /// Fail with `CliError::Input` when neither override nor persisted `glyph_standard` exists.
+    pub require_glyph_standard: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStats {
+    pub in_progress_recovered: usize,
+    pub intermediate_recovered: usize,
+    pub stale_config_invalidated: usize,
+    pub orphan_cache_files_removed: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
     pub glyph_standard: GlyphStandard,
     pub include_cp936_euro: bool,
+    pub noto_pairing: StylePairing,
     pub common_rule_version: String,
     pub algorithm_version: String,
     pub max_astra_calls: u64,
     pub astra_model: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct GlyphTransition<'a> {
-    pub codepoint: char,
-    pub next_stage: GlyphStage,
-    pub cache_key: Option<&'a str>,
-    pub sample_score: Option<f64>,
-    pub error_message: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AstraPurpose {
-    AlgorithmicValidation,
-    HardGlyph,
-}
-
-impl AstraPurpose {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::AlgorithmicValidation => "algorithmic_validation",
-            Self::HardGlyph => "hard_glyph",
-        }
+fn astra_purpose_as_str(purpose: AstraPurpose) -> &'static str {
+    match purpose {
+        AstraPurpose::AlgorithmicValidation => "algorithmic_validation",
+        AstraPurpose::HardGlyph => "hard_glyph",
     }
+}
 
-    fn from_db(s: &str) -> CliResult<Self> {
-        match s {
-            "algorithmic_validation" => Ok(Self::AlgorithmicValidation),
-            "hard_glyph" => Ok(Self::HardGlyph),
-            other => Err(CliError::Input(format!("unknown astra purpose `{other}`"))),
-        }
+fn astra_purpose_from_db(s: &str) -> CliResult<AstraPurpose> {
+    match s {
+        "algorithmic_validation" => Ok(AstraPurpose::AlgorithmicValidation),
+        "hard_glyph" => Ok(AstraPurpose::HardGlyph),
+        other => Err(CliError::Input(format!("unknown astra purpose `{other}`"))),
+    }
+}
+
+fn pairing_as_str(pairing: StylePairing) -> &'static str {
+    match pairing {
+        StylePairing::Serif => "serif",
+        StylePairing::Sans => "sans",
+    }
+}
+
+fn pairing_from_db(s: &str) -> CliResult<StylePairing> {
+    match s {
+        "serif" => Ok(StylePairing::Serif),
+        "sans" => Ok(StylePairing::Sans),
+        other => Err(CliError::Input(format!("unknown noto_pairing `{other}`"))),
     }
 }
 
@@ -288,7 +313,7 @@ pub struct StatusSnapshot {
 
 /// Durable SQLite stage-checkpoint store for `.llmfont-work/`.
 /// Writers hold an exclusive [`WorkspaceLock`]; read-only handles bypass locking for concurrent `status`.
-pub struct WorkspaceStore {
+pub(crate) struct WorkspaceStore {
     conn: Connection,
     work_dir: PathBuf,
     _lock: Option<WorkspaceLock>,
@@ -296,47 +321,170 @@ pub struct WorkspaceStore {
 }
 
 impl WorkspaceStore {
-    /// Open or initialize the workspace store, optionally preserving an existing Astra budget cap
-    /// unless the caller explicitly passed a new limit.
-    pub fn open_writer(work_dir: impl AsRef<Path>, config: &WorkspaceConfig) -> CliResult<Self> {
-        Self::open_writer_inner(work_dir, config, true)
-    }
-
-    /// Open writer without overwriting `astra_budget.max_calls` if the workspace already exists.
-    pub fn open_writer_preserving_budget(
+    /// Acquire `WorkspaceLock` first, open SQLite, and inside ONE `IMMEDIATE` transaction:
+    /// merge `overrides` onto persisted workspace config, recover `in_progress` and intermediate
+    /// checkpoints, and invalidate rows whose config versions became stale.
+    pub(crate) fn open_writer_with_overrides(
         work_dir: impl AsRef<Path>,
-        config: &WorkspaceConfig,
-    ) -> CliResult<Self> {
-        Self::open_writer_inner(work_dir, config, false)
-    }
-
-    fn open_writer_inner(
-        work_dir: impl AsRef<Path>,
-        config: &WorkspaceConfig,
-        update_existing_budget_cap: bool,
-    ) -> CliResult<Self> {
+        overrides: &WorkspaceOverrides,
+    ) -> CliResult<(Self, WorkspaceConfig, RecoveryStats)> {
+        if let Some(model) = overrides.astra_model.as_deref() {
+            crate::astra::validate_astra_model(model)?;
+        }
         let dir = work_dir.as_ref();
         let lock = WorkspaceLock::try_acquire(dir)?;
         let db_path = dir.join(DB_FILENAME);
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         init_schema(&conn)?;
 
-        let mut store = Self {
-            conn,
-            work_dir: dir.to_path_buf(),
-            _lock: Some(lock),
-            read_only: false,
+        let (resolved_cfg, recovery) = {
+            let now = now_unix();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing_std = get_cfg_tx(&tx, "glyph_standard")?
+                .map(|s| s.parse::<GlyphStandard>())
+                .transpose()?;
+            let glyph_standard = match overrides.glyph_standard.or(existing_std) {
+                Some(s) => s,
+                None if overrides.require_glyph_standard => {
+                    return Err(CliError::Input(
+                        "--glyph-standard <gb|traditional> is required on initial build".into(),
+                    ));
+                }
+                None => GlyphStandard::Gb,
+            };
+            let existing_euro = get_cfg_tx(&tx, "include_cp936_euro")?.map(|v| v == "1");
+            let include_cp936_euro = overrides.include_cp936_euro.or(existing_euro).unwrap_or(false);
+            let existing_pairing = get_cfg_tx(&tx, "noto_pairing")?
+                .map(|s| pairing_from_db(&s))
+                .transpose()?;
+            let noto_pairing = overrides
+                .noto_pairing
+                .or(existing_pairing)
+                .unwrap_or(StylePairing::Serif);
+            let common_rule_version = overrides
+                .common_rule_version
+                .clone()
+                .or(get_cfg_tx(&tx, "common_rule_version")?)
+                .unwrap_or_else(|| "v1".into());
+            let algorithm_version = overrides
+                .algorithm_version
+                .clone()
+                .or(get_cfg_tx(&tx, "algorithm_version")?)
+                .unwrap_or_else(|| "v1".into());
+
+            let existing_budget: Option<(i64, i64, String)> = tx
+                .query_row(
+                    "SELECT max_calls, reserved_calls, model_id FROM astra_budget WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let max_astra_calls = overrides
+                .max_astra_calls
+                .or_else(|| existing_budget.as_ref().map(|(m, _, _)| (*m).max(0) as u64))
+                .unwrap_or(20);
+            let astra_model = overrides
+                .astra_model
+                .clone()
+                .or_else(|| existing_budget.as_ref().map(|(_, _, m)| m.clone()))
+                .unwrap_or_else(|| crate::astra::DEFAULT_ASTRA_MODEL.into());
+            let valid_model = crate::astra::validate_astra_model(&astra_model)?.to_string();
+
+            set_cfg(&tx, "schema_version", SCHEMA_VERSION, now)?;
+            set_cfg(&tx, "glyph_standard", &glyph_standard.to_string(), now)?;
+            set_cfg(
+                &tx,
+                "include_cp936_euro",
+                if include_cp936_euro { "1" } else { "0" },
+                now,
+            )?;
+            set_cfg(&tx, "noto_pairing", pairing_as_str(noto_pairing), now)?;
+            set_cfg(&tx, "common_rule_version", &common_rule_version, now)?;
+            set_cfg(&tx, "algorithm_version", &algorithm_version, now)?;
+
+            // Never reset `reserved_calls` when resuming an existing workspace.
+            if existing_budget.is_none() {
+                tx.execute(
+                    "INSERT INTO astra_budget (id, max_calls, reserved_calls, model_id, updated_at)
+                     VALUES (1, ?1, 0, ?2, ?3)",
+                    params![max_astra_calls as i64, valid_model, now],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE astra_budget SET max_calls = ?1, model_id = ?2, updated_at = ?3 WHERE id = 1",
+                    params![max_astra_calls as i64, valid_model, now],
+                )?;
+            }
+
+            let in_progress_recovered = tx.execute(
+                "UPDATE glyph_checkpoints
+                 SET stage = last_stable_stage, in_progress = 0, updated_at = ?1
+                 WHERE in_progress = 1",
+                params![now],
+            )?;
+            let intermediate_recovered = tx.execute(
+                "UPDATE glyph_checkpoints
+                 SET stage = 'pending', last_stable_stage = 'pending', in_progress = 0, updated_at = ?1
+                 WHERE stage IN ('sample_extracted', 'generated_audited', 'hard', 'repaired_1', 'repaired_2', 'repaired_3')",
+                params![now],
+            )?;
+            let std_str = glyph_standard.to_string();
+            let stale_config_invalidated = tx.execute(
+                "UPDATE glyph_checkpoints
+                 SET stage = 'pending', last_stable_stage = 'pending', in_progress = 0,
+                     cache_key = NULL, artifact_hash = NULL,
+                     glyph_standard = ?1, common_rule_version = ?2, algorithm_version = ?3,
+                     error_message = 'invalidated by workspace config update', updated_at = ?4
+                 WHERE (stage != 'pending' OR artifact_hash IS NOT NULL)
+                   AND (glyph_standard != ?1 OR common_rule_version != ?2 OR algorithm_version != ?3)",
+                params![std_str, common_rule_version, algorithm_version, now],
+            )?;
+            tx.execute(
+                "UPDATE glyph_checkpoints
+                 SET glyph_standard = ?1, common_rule_version = ?2, algorithm_version = ?3, updated_at = ?4
+                 WHERE stage = 'pending' AND artifact_hash IS NULL
+                   AND (glyph_standard != ?1 OR common_rule_version != ?2 OR algorithm_version != ?3)",
+                params![std_str, common_rule_version, algorithm_version, now],
+            )?;
+            tx.commit()?;
+
+            (
+                WorkspaceConfig {
+                    glyph_standard,
+                    include_cp936_euro,
+                    noto_pairing,
+                    common_rule_version,
+                    algorithm_version,
+                    max_astra_calls,
+                    astra_model: valid_model,
+                },
+                RecoveryStats {
+                    in_progress_recovered,
+                    intermediate_recovered,
+                    stale_config_invalidated,
+                    orphan_cache_files_removed: 0,
+                },
+            )
         };
-        store.sync_config(config, update_existing_budget_cap)?;
-        Ok(store)
+
+        Ok((
+            Self {
+                conn,
+                work_dir: dir.to_path_buf(),
+                _lock: Some(lock),
+                read_only: false,
+            },
+            resolved_cfg,
+            recovery,
+        ))
     }
 
     /// Open an existing workspace store strictly read-only without acquiring the writer lock.
-    pub fn open_readonly(work_dir: impl AsRef<Path>) -> CliResult<Self> {
+    pub(crate) fn open_readonly(work_dir: impl AsRef<Path>) -> CliResult<(Self, WorkspaceConfig)> {
         let dir = work_dir.as_ref();
         let db_path = dir.join(DB_FILENAME);
         if !db_path.is_file() {
@@ -348,12 +496,41 @@ impl WorkspaceStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&db_path, flags)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        Ok(Self {
+        let store = Self {
             conn,
             work_dir: dir.to_path_buf(),
             _lock: None,
             read_only: true,
-        })
+        };
+        let glyph_standard = store
+            .get_config_value("glyph_standard")?
+            .map(|s| s.parse::<GlyphStandard>())
+            .transpose()?
+            .unwrap_or(GlyphStandard::Gb);
+        let include_cp936_euro =
+            store.get_config_value("include_cp936_euro")?.as_deref() == Some("1");
+        let noto_pairing = store
+            .get_config_value("noto_pairing")?
+            .map(|s| pairing_from_db(&s))
+            .transpose()?
+            .unwrap_or(StylePairing::Serif);
+        let common_rule_version = store
+            .get_config_value("common_rule_version")?
+            .unwrap_or_else(|| "v1".into());
+        let algorithm_version = store
+            .get_config_value("algorithm_version")?
+            .unwrap_or_else(|| "v1".into());
+        let budget = store.astra_budget()?;
+        let cfg = WorkspaceConfig {
+            glyph_standard,
+            include_cp936_euro,
+            noto_pairing,
+            common_rule_version,
+            algorithm_version,
+            max_astra_calls: budget.max_calls,
+            astra_model: budget.model_id,
+        };
+        Ok((store, cfg))
     }
 
     pub fn work_dir(&self) -> &Path {
@@ -364,51 +541,6 @@ impl WorkspaceStore {
         if self.read_only {
             return Err(CliError::Input("cannot mutate a read-only workspace store".into()));
         }
-        Ok(())
-    }
-
-    fn sync_config(
-        &mut self,
-        config: &WorkspaceConfig,
-        update_existing_budget_cap: bool,
-    ) -> CliResult<()> {
-        self.ensure_writable()?;
-        let valid_model = crate::astra::validate_astra_model(&config.astra_model)?;
-        let now = now_unix();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_cfg(&tx, "schema_version", SCHEMA_VERSION, now)?;
-        set_cfg(&tx, "glyph_standard", &config.glyph_standard.to_string(), now)?;
-        set_cfg(
-            &tx,
-            "include_cp936_euro",
-            if config.include_cp936_euro { "1" } else { "0" },
-            now,
-        )?;
-        set_cfg(&tx, "common_rule_version", &config.common_rule_version, now)?;
-        set_cfg(&tx, "algorithm_version", &config.algorithm_version, now)?;
-
-        // Never reset `reserved_calls` when resuming an existing workspace.
-        let existing_budget: Option<i64> = tx
-            .query_row("SELECT reserved_calls FROM astra_budget WHERE id = 1", [], |r| r.get(0))
-            .optional()?;
-        if existing_budget.is_none() {
-            tx.execute(
-                "INSERT INTO astra_budget (id, max_calls, reserved_calls, model_id, updated_at)
-                 VALUES (1, ?1, 0, ?2, ?3)",
-                params![config.max_astra_calls as i64, valid_model, now],
-            )?;
-        } else if update_existing_budget_cap {
-            tx.execute(
-                "UPDATE astra_budget SET max_calls = ?1, model_id = ?2, updated_at = ?3 WHERE id = 1",
-                params![config.max_astra_calls as i64, valid_model, now],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE astra_budget SET model_id = ?1, updated_at = ?2 WHERE id = 1",
-                params![valid_model, now],
-            )?;
-        }
-        tx.commit()?;
         Ok(())
     }
 
@@ -545,34 +677,6 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Roll back any rows left `in_progress = 1` by an interrupted run to `last_stable_stage`.
-    /// Never modifies `astra_budget`.
-    pub fn recover_in_progress(&mut self) -> CliResult<usize> {
-        self.ensure_writable()?;
-        let count = self.conn.execute(
-            "UPDATE glyph_checkpoints
-             SET stage = last_stable_stage, in_progress = 0, updated_at = ?1
-             WHERE in_progress = 1",
-            params![now_unix()],
-        )?;
-        Ok(count)
-    }
-
-    /// Roll back non-terminal intermediate checkpoints (`sample_extracted`, `generated_audited`,
-    /// `hard`, `repaired_1..=3`) left behind by a mid-stage crash back to `pending` so replay
-    /// strictly follows legal state-machine transitions without `InvalidTransition`.
-    /// Never touches `accepted`, `unresolved`, `failed`, or `astra_budget`.
-    pub fn recover_intermediate_checkpoints(&mut self) -> CliResult<usize> {
-        self.ensure_writable()?;
-        let count = self.conn.execute(
-            "UPDATE glyph_checkpoints
-             SET stage = 'pending', last_stable_stage = 'pending', in_progress = 0, updated_at = ?1
-             WHERE stage IN ('sample_extracted', 'generated_audited', 'hard', 'repaired_1', 'repaired_2', 'repaired_3')",
-            params![now_unix()],
-        )?;
-        Ok(count)
-    }
-
     /// Persist sample audit warnings for a confirmed Sample Glyph so resumed reports keep them.
     pub fn persist_sample_warnings(&mut self, ch: char, warnings: &[String]) -> CliResult<()> {
         self.ensure_writable()?;
@@ -604,6 +708,24 @@ impl WorkspaceStore {
                 if !ws.is_empty() {
                     out.push((ch, ws));
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load artifact SHA-256 hashes for all accepted Sample Glyphs.
+    pub fn load_sample_artifact_hashes(&self) -> CliResult<BTreeMap<char, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT codepoint, artifact_hash FROM glyph_checkpoints
+             WHERE path = 'sample' AND stage = 'accepted' AND artifact_hash IS NOT NULL
+             ORDER BY codepoint",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (cp, digest) = row?;
+            if let Some(ch) = char::from_u32(cp) {
+                out.insert(ch, digest);
             }
         }
         Ok(out)
@@ -718,59 +840,6 @@ impl WorkspaceStore {
     }
 
     /// Apply multiple forward checkpoint transitions in a single SQLite transaction.
-    pub fn record_transitions_batch(&mut self, updates: &[GlyphTransition<'_>]) -> CliResult<()> {
-        self.ensure_writable()?;
-        let now = now_unix();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for u in updates {
-            let cp = u.codepoint as u32;
-            let (path_str, from_str): (String, String) = tx
-                .query_row(
-                    "SELECT path, stage FROM glyph_checkpoints WHERE codepoint = ?1",
-                    params![cp],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| CliError::Input(format!("glyph U+{cp:04X} not initialized")))?;
-            let path = GlyphPath::from_db(&path_str)?;
-            let from = GlyphStage::from_db(&from_str)?;
-            if !is_valid_transition(path, from, u.next_stage) {
-                return Err(CliError::InvalidTransition {
-                    codepoint: cp,
-                    path,
-                    from,
-                    to: u.next_stage,
-                });
-            }
-            let next_path = if matches!(u.next_stage, GlyphStage::FallbackToMissing) {
-                GlyphPath::Missing
-            } else {
-                path
-            };
-            let stage_s = u.next_stage.as_db_str();
-            tx.execute(
-                "UPDATE glyph_checkpoints
-                 SET path = ?1, stage = ?2, last_stable_stage = ?2, in_progress = 0,
-                     cache_key = COALESCE(?3, cache_key),
-                     sample_score = COALESCE(?4, sample_score),
-                     error_message = COALESCE(?5, error_message),
-                     updated_at = ?6
-                 WHERE codepoint = ?7",
-                params![
-                    next_path.as_str(),
-                    stage_s,
-                    u.cache_key,
-                    u.sample_score,
-                    u.error_message,
-                    now,
-                    cp
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn load_cached_glyph(
         &self,
         cache: &ContentAddressedCache,
@@ -903,38 +972,6 @@ impl WorkspaceStore {
         Ok(affected)
     }
 
-    /// Invalidate strictly those checkpoints whose recorded `glyph_standard`,
-    /// `common_rule_version`, or `algorithm_version` differs from current `workspace_config`.
-    pub fn invalidate_stale_config(&mut self) -> CliResult<usize> {
-        self.ensure_writable()?;
-        let std_str = self
-            .get_config_value("glyph_standard")?
-            .ok_or_else(|| CliError::Input("missing glyph_standard in workspace config".into()))?;
-        let rule_ver = self.get_config_value("common_rule_version")?.unwrap_or_default();
-        let alg_ver = self.get_config_value("algorithm_version")?.unwrap_or_default();
-        let now = now_unix();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let affected = tx.execute(
-            "UPDATE glyph_checkpoints
-             SET stage = 'pending', last_stable_stage = 'pending', in_progress = 0,
-                 cache_key = NULL, artifact_hash = NULL,
-                 glyph_standard = ?1, common_rule_version = ?2, algorithm_version = ?3,
-                 error_message = 'invalidated by workspace config update', updated_at = ?4
-             WHERE (stage != 'pending' OR artifact_hash IS NOT NULL)
-               AND (glyph_standard != ?1 OR common_rule_version != ?2 OR algorithm_version != ?3)",
-            params![std_str, rule_ver, alg_ver, now],
-        )?;
-        tx.execute(
-            "UPDATE glyph_checkpoints
-             SET glyph_standard = ?1, common_rule_version = ?2, algorithm_version = ?3, updated_at = ?4
-             WHERE stage = 'pending' AND artifact_hash IS NULL
-               AND (glyph_standard != ?1 OR common_rule_version != ?2 OR algorithm_version != ?3)",
-            params![std_str, rule_ver, alg_ver, now],
-        )?;
-        tx.commit()?;
-        Ok(affected)
-    }
-
     pub fn record_asset(&mut self, asset: &AssetRecord) -> CliResult<()> {
         self.ensure_writable()?;
         self.conn.execute(
@@ -960,6 +997,26 @@ impl WorkspaceStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn list_assets_by_prefix(&self, prefix: &str) -> CliResult<Vec<AssetRecord>> {
+        let pattern = format!("{prefix}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT asset_id, kind, path, sha256, version, license, metadata_json
+             FROM assets WHERE asset_id LIKE ?1 ORDER BY asset_id DESC",
+        )?;
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok(AssetRecord {
+                asset_id: r.get(0)?,
+                kind: r.get(1)?,
+                path: r.get(2)?,
+                sha256: r.get(3)?,
+                version: r.get(4)?,
+                license: r.get(5)?,
+                metadata_json: r.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CliError::from)
     }
 
     pub fn get_asset(&self, asset_id: &str) -> CliResult<Option<AssetRecord>> {
@@ -1001,28 +1058,6 @@ impl WorkspaceStore {
         row.transpose()
     }
 
-    /// Durably reserve one Astra call before launching `codex`. Crashes never refund it.
-    pub fn reserve_astra_call(
-        &mut self,
-        purpose: AstraPurpose,
-        codepoints: &[char],
-        note: &str,
-    ) -> CliResult<i64> {
-        let model_id = self.astra_budget()?.model_id;
-        self.reserve_astra_call_with_model(purpose, codepoints, &model_id, note)
-    }
-
-    /// Durably reserve one Astra call with explicit model ID recorded in `astra_audits`.
-    pub fn reserve_astra_call_with_model(
-        &mut self,
-        purpose: AstraPurpose,
-        codepoints: &[char],
-        model_id: &str,
-        note: &str,
-    ) -> CliResult<i64> {
-        self.reserve_astra_call_with_model_and_sheet(purpose, codepoints, model_id, None, note)
-    }
-
     /// Durably reserve one Astra call binding `model_id` and `contact_sheet_sha256`.
     pub fn reserve_astra_call_with_model_and_sheet(
         &mut self,
@@ -1058,15 +1093,11 @@ impl WorkspaceStore {
         tx.execute(
             "INSERT INTO astra_audits (purpose, codepoints_json, model_id, contact_sheet_sha256, status, disposition, error_message, created_at)
              VALUES (?1, ?2, ?3, ?4, 'reserved', 'reserved', ?5, ?6)",
-            params![purpose.as_str(), cps_json, valid_model, contact_sheet_sha256, err_note, now],
+            params![astra_purpose_as_str(purpose), cps_json, valid_model, contact_sheet_sha256, err_note, now],
         )?;
         let audit_id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(audit_id)
-    }
-
-    pub fn commit_astra_audit(&mut self, audit_id: i64, response_json: &str) -> CliResult<()> {
-        self.commit_astra_audit_with_verdict(audit_id, response_json, "committed", "committed")
     }
 
     pub fn commit_astra_audit_with_verdict(
@@ -1119,7 +1150,7 @@ impl WorkspaceStore {
                  FROM astra_audits
                  WHERE purpose = ?1 AND codepoints_json = ?2 AND contact_sheet_sha256 = ?3 AND status = 'committed'
                  ORDER BY id DESC LIMIT 1",
-                params![purpose.as_str(), cps_json, contact_sheet_sha256],
+                params![astra_purpose_as_str(purpose), cps_json, contact_sheet_sha256],
                 row_to_audit,
             )
             .optional()?;
@@ -1140,11 +1171,12 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    /// Return `(cleared_routine_codepoints, sample_codepoints)` persisted in SQLite.
-    /// Used by `validate` to guarantee neither class can be routed into Astra.
-    pub fn cleared_routine_and_sample_codepoints(&self) -> CliResult<(Vec<char>, Vec<char>)> {
+    /// Return authoritative confirmed Sample Glyph codepoints matching compilable cache rows.
+    pub fn confirmed_sample_codepoints(&self) -> CliResult<BTreeSet<char>> {
         let mut stmt = self.conn.prepare(
-            "SELECT codepoint, path, stage, provenance_json FROM glyph_checkpoints ORDER BY codepoint",
+            "SELECT codepoint, path, stage, provenance_json FROM glyph_checkpoints
+             WHERE stage IN ('accepted', 'unresolved') AND artifact_hash IS NOT NULL
+             ORDER BY codepoint",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1154,10 +1186,39 @@ impl WorkspaceStore {
                 r.get::<_, Option<String>>(3)?,
             ))
         })?;
-        let mut cleared_routine = Vec::new();
-        let mut samples = Vec::new();
+        let mut samples = BTreeSet::new();
         for row in rows {
             let (cp_u, path_s, stage_s, prov_opt) = row?;
+            let Some(ch) = char::from_u32(cp_u) else {
+                continue;
+            };
+            let is_sample = (path_s == "sample" && stage_s == "accepted")
+                || prov_opt
+                    .as_deref()
+                    .is_some_and(|p| p.contains("\"sample_glyph\""));
+            if is_sample {
+                samples.insert(ch);
+            }
+        }
+        Ok(samples)
+    }
+
+    /// Return authoritative cleared Routine Glyph codepoints (`accepted` non-sample glyphs).
+    pub fn cleared_routine_codepoints(&self) -> CliResult<BTreeSet<char>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT codepoint, path, provenance_json FROM glyph_checkpoints
+             WHERE stage = 'accepted' ORDER BY codepoint",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut cleared = BTreeSet::new();
+        for row in rows {
+            let (cp_u, path_s, prov_opt) = row?;
             let Some(ch) = char::from_u32(cp_u) else {
                 continue;
             };
@@ -1165,13 +1226,11 @@ impl WorkspaceStore {
                 || prov_opt
                     .as_deref()
                     .is_some_and(|p| p.contains("\"sample_glyph\""));
-            if is_sample {
-                samples.push(ch);
-            } else if stage_s == "accepted" {
-                cleared_routine.push(ch);
+            if !is_sample {
+                cleared.insert(ch);
             }
         }
-        Ok((cleared_routine, samples))
+        Ok(cleared)
     }
 
     pub fn astra_budget(&self) -> CliResult<AstraBudgetSnapshot> {
@@ -1358,6 +1417,16 @@ fn init_schema(conn: &Connection) -> CliResult<()> {
     Ok(())
 }
 
+fn get_cfg_tx(conn: &Connection, key: &str) -> CliResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM workspace_config WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(CliError::from)
+}
+
 fn set_cfg(conn: &Connection, key: &str, value: &str, now: i64) -> CliResult<()> {
     conn.execute(
         "INSERT INTO workspace_config (key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -1454,7 +1523,7 @@ fn row_to_audit(r: &rusqlite::Row<'_>) -> rusqlite::Result<CliResult<AstraAuditR
         }
         Ok(AstraAuditRecord {
             id,
-            purpose: AstraPurpose::from_db(&purpose_s)?,
+            purpose: astra_purpose_from_db(&purpose_s)?,
             codepoints,
             model_id,
             contact_sheet_sha256,

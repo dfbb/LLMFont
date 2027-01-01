@@ -7,8 +7,8 @@ pub mod noto;
 pub mod verify;
 
 pub use compiler::{
-    compile_and_write_ttf, compile_ttf, compile_ttf_subset, CompileOptions, CompiledFont,
-    FontMetadata, PostTableFormat,
+    compile_and_write_ttf, compile_ttf, compile_ttf_subset, deliver_ttf_bytes, deliver_ttf_to_file,
+    CompileOptions, CompiledFont, DeliveryOptions, FontMetadata, PostTableFormat,
 };
 pub use cu2qu::{
     convert_glyph_to_quad, cubic_to_quad_contour, decode_quad_contour_to_cubic, Cu2QuConfig,

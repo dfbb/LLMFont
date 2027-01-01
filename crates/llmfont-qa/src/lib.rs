@@ -5,6 +5,7 @@ pub mod astra;
 pub mod audit;
 pub mod contact_sheet;
 pub mod error;
+pub mod gate;
 pub mod repair;
 
 pub use astra::{
@@ -22,8 +23,12 @@ pub use contact_sheet::{
     render_contact_sheet, ContactSheetEntry, ContactSheetImage, ContactSheetOptions,
 };
 pub use error::{QaError, QaResult};
+pub use gate::{
+    run_quality_gate, MissingGlyphExecutor, QualityGateOutcome, QualityGateRequest,
+    QualityGateResolution,
+};
 pub use repair::{
-    compare_candidates, repair_hard_glyph, CandidateScore, GlyphRepairExecutor, RepairAction,
-    RepairContext, RepairOutcome, RepairRequest, RepairRoundRecord, RepairStatus,
-    MAX_REPAIR_ROUNDS,
+    compare_candidates, repair_hard_glyph, CandidateScore, ExecutorFailure, GlyphRepairExecutor,
+    RepairAction, RepairContext, RepairDirective, RepairOutcome, RepairRequest, RepairRoundRecord,
+    RepairStatus, MAX_REPAIR_ROUNDS,
 };

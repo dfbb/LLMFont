@@ -7,6 +7,7 @@ pub mod error;
 pub mod font_loader;
 pub mod glyph;
 pub mod raster;
+pub mod repair;
 pub mod svg;
 
 pub use charset::{
@@ -23,4 +24,5 @@ pub use glyph::{
     CANONICAL_UPEM, CONTOUR_CLOSURE_TOL, HAN_ADVANCE_WIDTH, MIN_CONTOUR_AREA,
 };
 pub use raster::{rasterize_contours, rasterize_glyph, rasterize_outline, GrayBitmap, RasterOptions};
+pub use repair::RepairDirective;
 pub use svg::{parse_svg, KangxiSvgIndex};

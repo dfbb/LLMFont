@@ -2,6 +2,7 @@
 
 pub mod benchmark;
 pub mod error;
+pub mod extractor;
 pub mod geometric;
 pub mod hybrid;
 pub mod pipeline;
@@ -14,6 +15,7 @@ pub use benchmark::{
     ModeBenchmarkSummary, KANGXI_SVG_RESIDUAL_NOTE,
 };
 pub use error::{VecError, VecResult};
+pub use extractor::{SampleGlyphExtractor, StarVectorFactory, StarVectorProvider};
 pub use geometric::{GeometricConfig, GeometricVectorizer};
 pub use hybrid::{
     extract_sample_glyph_hybrid, select_best_candidate, vectorize_hybrid, CandidateEvaluation,

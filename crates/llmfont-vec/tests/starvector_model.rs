@@ -93,6 +93,165 @@ fn parse_starvector_svg_accepts_closed_subset_and_rejects_malformed_or_truncated
     }
 }
 
+#[test]
+fn load_from_source_accepts_in_memory_tensor_source_and_validates_contract_without_disk() {
+    use std::collections::BTreeMap;
+
+    use llmfont_mlx::InMemoryTensorSource;
+    use llmfont_vec::{
+        validate_starvector_contract, StarVectorModel, StarVectorModelConfig, StarVectorTokenizer,
+        EMBED_TOKENS_KEY,
+    };
+
+    let cfg = StarVectorModelConfig {
+        hidden_size: 4,
+        image_encoder_type: "siglip_384".into(),
+        image_size: 8,
+        max_length_train: 16,
+        num_attention_heads: 2,
+        num_hidden_layers: 1,
+        num_kv_heads: 1,
+        vocab_size: 4,
+        adapter_norm: "layer_norm".into(),
+        torch_dtype: "float32".into(),
+        vision_hidden_size: 4,
+        vision_intermediate_size: 8,
+        vision_num_heads: 2,
+        vision_num_layers: 1,
+        vision_patch_size: 4,
+        vision_layer_norm_eps: 1e-6,
+        lm_intermediate_size: 8,
+        lm_layer_norm_eps: 1e-5,
+        rope_theta: 1_000_000.0,
+        sliding_window: 16,
+    };
+
+    let mut vocab = BTreeMap::new();
+    vocab.insert("<|endoftext|>".into(), 0);
+    vocab.insert("a".into(), 1);
+    vocab.insert("b".into(), 2);
+    vocab.insert("c".into(), 3);
+    let mut added = BTreeMap::new();
+    added.insert("[PAD]".into(), 4);
+    added.insert("<svg-start>".into(), 5);
+    added.insert("<image-start>".into(), 6);
+    added.insert("<caption-start>".into(), 7);
+    added.insert("<svg-end>".into(), 8);
+    let tok = StarVectorTokenizer::from_parts(vocab, vec![], added, BTreeMap::new(), 4)
+        .expect("synthetic tokenizer");
+
+    // Empty source must fail contract validation with ModelLoad before touching MLX.
+    let mut empty = InMemoryTensorSource::new();
+    assert!(matches!(
+        validate_starvector_contract(&cfg, &tok, &empty),
+        Err(VecError::ModelLoad(_))
+    ));
+    assert!(matches!(
+        StarVectorModel::load_from_source(cfg.clone(), tok.clone(), &mut empty, None),
+        Err(VecError::ModelLoad(_))
+    ));
+
+    // Populate complete minimal synthetic weights matching the contract shapes.
+    let mut src = InMemoryTensorSource::new();
+    let mut insert_zeros = |name: &str, shape: Vec<usize>| {
+        let numel: usize = shape.iter().product();
+        src.insert_f32(name, shape, &vec![0.0f32; numel]).unwrap();
+    };
+    let vh = cfg.vision_hidden_size;
+    let vi = cfg.vision_intermediate_size;
+    let np = cfg.num_patches();
+    let ps = cfg.vision_patch_size;
+    let h = cfg.hidden_size;
+    let li = cfg.lm_intermediate_size;
+    let kv_dim = (h / cfg.num_attention_heads) * cfg.num_kv_heads;
+    let vocab_rows = cfg.vocab_size + 5;
+
+    insert_zeros(
+        "model.image_encoder.visual_encoder.embeddings.patch_embedding.weight",
+        vec![vh, 3, ps, ps],
+    );
+    insert_zeros(
+        "model.image_encoder.visual_encoder.embeddings.patch_embedding.bias",
+        vec![vh],
+    );
+    insert_zeros(
+        "model.image_encoder.visual_encoder.embeddings.position_embedding.weight",
+        vec![np, vh],
+    );
+    insert_zeros("model.image_encoder.visual_encoder.post_layernorm.weight", vec![vh]);
+    insert_zeros("model.image_encoder.visual_encoder.post_layernorm.bias", vec![vh]);
+    let vp = "model.image_encoder.visual_encoder.encoder.layers.0";
+    for (suffix, shape) in [
+        ("layer_norm1.weight", vec![vh]),
+        ("layer_norm1.bias", vec![vh]),
+        ("self_attn.q_proj.weight", vec![vh, vh]),
+        ("self_attn.q_proj.bias", vec![vh]),
+        ("self_attn.k_proj.weight", vec![vh, vh]),
+        ("self_attn.k_proj.bias", vec![vh]),
+        ("self_attn.v_proj.weight", vec![vh, vh]),
+        ("self_attn.v_proj.bias", vec![vh]),
+        ("self_attn.out_proj.weight", vec![vh, vh]),
+        ("self_attn.out_proj.bias", vec![vh]),
+        ("layer_norm2.weight", vec![vh]),
+        ("layer_norm2.bias", vec![vh]),
+        ("mlp.fc1.weight", vec![vi, vh]),
+        ("mlp.fc1.bias", vec![vi]),
+        ("mlp.fc2.weight", vec![vh, vi]),
+        ("mlp.fc2.bias", vec![vh]),
+    ] {
+        insert_zeros(&format!("{vp}.{suffix}"), shape);
+    }
+
+    insert_zeros("model.image_projection.c_fc.weight", vec![vh * 2, vh]);
+    insert_zeros("model.image_projection.c_fc.bias", vec![vh * 2]);
+    insert_zeros("model.image_projection.c_proj.weight", vec![h, vh * 2]);
+    insert_zeros("model.image_projection.c_proj.bias", vec![h]);
+    insert_zeros("model.image_projection.norm.weight", vec![np, h]);
+    insert_zeros("model.image_projection.norm.bias", vec![np, h]);
+
+    insert_zeros(EMBED_TOKENS_KEY, vec![vocab_rows, h]);
+    let lp = "model.svg_transformer.transformer.model.layers.0";
+    for (suffix, shape) in [
+        ("input_layernorm.weight", vec![h]),
+        ("input_layernorm.bias", vec![h]),
+        ("self_attn.q_proj.weight", vec![h, h]),
+        ("self_attn.q_proj.bias", vec![h]),
+        ("self_attn.k_proj.weight", vec![kv_dim, h]),
+        ("self_attn.k_proj.bias", vec![kv_dim]),
+        ("self_attn.v_proj.weight", vec![kv_dim, h]),
+        ("self_attn.v_proj.bias", vec![kv_dim]),
+        ("self_attn.o_proj.weight", vec![h, h]),
+        ("self_attn.o_proj.bias", vec![h]),
+        ("post_attention_layernorm.weight", vec![h]),
+        ("post_attention_layernorm.bias", vec![h]),
+        ("mlp.c_fc.weight", vec![li, h]),
+        ("mlp.c_fc.bias", vec![li]),
+        ("mlp.c_proj.weight", vec![h, li]),
+        ("mlp.c_proj.bias", vec![h]),
+    ] {
+        insert_zeros(&format!("{lp}.{suffix}"), shape);
+    }
+    insert_zeros("model.svg_transformer.transformer.model.norm.weight", vec![h]);
+    insert_zeros("model.svg_transformer.transformer.model.norm.bias", vec![h]);
+
+    validate_starvector_contract(&cfg, &tok, &src).expect("in-memory contract validation");
+    let res = StarVectorModel::load_from_source(cfg, tok, &mut src, None);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let model = res.expect("load_from_source must succeed on Apple Silicon MLX");
+        assert_eq!(model.config().num_patches(), 4);
+        assert_eq!(model.weights().patch_emb_weight.shape(), vec![vh, ps, ps, 3]);
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        assert!(
+            matches!(res, Err(VecError::Mlx(llmfont_mlx::MlxError::UnsupportedPlatform(_)))),
+            "expected UnsupportedPlatform after contract validation on non-macOS, got {}",
+            res.err().map(|e| e.to_string()).unwrap_or_else(|| "Ok".into())
+        );
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod mlx_live {
     use super::*;

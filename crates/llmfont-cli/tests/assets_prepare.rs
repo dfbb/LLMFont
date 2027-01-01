@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use llmfont_cli::{
     prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle, verify_offline_preflight,
-    AssetFetcher, CliError, ModelPaths, NotoPinManifest, NotoPinPackage, WorkspaceConfig,
-    WorkspaceStore,
+    AssetFetcher, CliError, ModelPaths, NotoPinManifest, NotoPinPackage, WorkspaceOverrides,
+    WorkspaceSession,
 };
 use llmfont_core::{
     CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point, TargetCharset,
@@ -325,14 +325,15 @@ fn build_full_han_glyphwiki_dumps(dir: &Path, charset: &TargetCharset, drop_one:
     (newest, all_ver)
 }
 
-fn ws_cfg() -> WorkspaceConfig {
-    WorkspaceConfig {
-        glyph_standard: GlyphStandard::Gb,
-        include_cp936_euro: false,
-        common_rule_version: "v1".into(),
-        algorithm_version: "alg-1".into(),
-        max_astra_calls: 5,
-        astra_model: "gpt-6.3-astra".into(),
+fn ws_overrides() -> WorkspaceOverrides {
+    WorkspaceOverrides {
+        glyph_standard: Some(GlyphStandard::Gb),
+        include_cp936_euro: Some(false),
+        common_rule_version: Some("v1".into()),
+        algorithm_version: Some("alg-1".into()),
+        max_astra_calls: Some(5),
+        astra_model: Some("gpt-6.3-astra".into()),
+        ..WorkspaceOverrides::default()
     }
 }
 
@@ -354,7 +355,7 @@ fn prepare_offline_stages_verified_noto_and_rejects_tamper_license_or_missing_co
     let staged = tmp.path().join("staged-noto");
     create_staged_noto_dir(&staged, &charset, None);
 
-    let mut store = WorkspaceStore::open_writer(&work, &ws_cfg()).unwrap();
+    let mut store = WorkspaceSession::open_writer(&work, ws_overrides()).unwrap();
     let report = prepare_noto_bundle(
         &mut store,
         Some(&staged),
@@ -456,7 +457,7 @@ fn prepare_glyphwiki_models_exclude_fontdiffuser_and_offline_preflight_checks_al
     fs::create_dir_all(fd_path.parent().unwrap()).unwrap();
     fs::write(&fd_path, b"not-for-default-build").unwrap();
 
-    let mut store = WorkspaceStore::open_writer(&work, &ws_cfg()).unwrap();
+    let mut store = WorkspaceSession::open_writer(&work, ws_overrides()).unwrap();
     prepare_noto_bundle(
         &mut store,
         Some(&staged_noto),
@@ -503,6 +504,16 @@ fn prepare_glyphwiki_models_exclude_fontdiffuser_and_offline_preflight_checks_al
 
     // Offline pre-flight passes when intact.
     verify_offline_preflight(&store, StylePairing::Serif, &charset).unwrap();
+
+    // Tampering cached safetensors bytes MUST fail via SafetensorsCache::verify_cached.
+    let fvf_cached = model_report.flowvecfont_cached_path.unwrap();
+    let orig_fvf = fs::read(&fvf_cached).unwrap();
+    let mut bad_fvf = orig_fvf.clone();
+    bad_fvf[0] ^= 0xFF;
+    fs::write(&fvf_cached, &bad_fvf).unwrap();
+    let err = verify_offline_preflight(&store, StylePairing::Serif, &charset).unwrap_err();
+    assert!(matches!(err, CliError::AssetVerification { .. }));
+    fs::write(&fvf_cached, &orig_fvf).unwrap();
 
     // Missing Han char in GlyphWiki dump MUST fail immediately.
     let (gw_bad, _) = build_full_han_glyphwiki_dumps(&tmp.path().join("gw-bad"), &charset, true);

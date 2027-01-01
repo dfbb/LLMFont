@@ -112,7 +112,7 @@ fn loads_all_ref_xl_weights_into_mlx_arrays() {
     let mut archive = CheckpointArchive::open(Path::new(REF_XL_CKPT)).unwrap();
     let vae_cfg = FvfVaeConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
     let flow_cfg = FlowConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
-    let model = FlowVecFontRefXl::from_checkpoint(
+    let model = FlowVecFontRefXl::from_source(
         &mut archive,
         vae_cfg,
         flow_cfg,
@@ -134,7 +134,7 @@ fn loads_all_ref_xl_weights_into_mlx_arrays() {
 fn fvf_vae_round_trip_reconstructs_clean_and_kangxi_glyphs_with_high_iou() {
     let mut archive = CheckpointArchive::open(Path::new(REF_XL_CKPT)).unwrap();
     let vae_cfg = FvfVaeConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
-    let vae = FvfVae::from_checkpoint(&mut archive, vae_cfg).unwrap();
+    let vae = FvfVae::from_source(&mut archive, vae_cfg).unwrap();
 
     // Check both winding conventions on clean synthetic glyphs to empirically verify torchfont parity.
     for conv in [WindingConvention::CwOuter, WindingConvention::CcwOuter] {
@@ -203,7 +203,7 @@ fn flowvecfont_ref_xl_samples_valid_canonical_glyph_deterministically() {
     let mut archive = CheckpointArchive::open(Path::new(REF_XL_CKPT)).unwrap();
     let vae_cfg = FvfVaeConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
     let flow_cfg = FlowConfig::from_hyper_parameters(archive.hyper_parameters()).unwrap();
-    let model = FlowVecFontRefXl::from_checkpoint(
+    let model = FlowVecFontRefXl::from_source(
         &mut archive,
         vae_cfg,
         flow_cfg,

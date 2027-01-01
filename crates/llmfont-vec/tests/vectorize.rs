@@ -329,3 +329,58 @@ fn unconfigured_modes_fail_explicitly_and_custom_backend_plugs_in() {
         Err(VecError::InvalidConfig(_))
     ));
 }
+
+#[test]
+fn vectorize_gray_bitmap_traces_96x96_hollow_glyph_directly() {
+    let mut bitmap = GrayBitmap::new(96, 96).unwrap();
+    for y in 0..96u32 {
+        for x in 0..96u32 {
+            let outer = (16..80).contains(&x) && (16..80).contains(&y);
+            let hole = (34..62).contains(&x) && (34..62).contains(&y);
+            if outer && !hole {
+                bitmap.set(x, y, 255);
+            }
+        }
+    }
+
+    let vectorizer = llmfont_vec::GeometricVectorizer::new(GeometricConfig::default());
+    let outline = vectorizer
+        .vectorize_gray_bitmap(&bitmap, '口')
+        .expect("96x96 hollow bitmap should trace directly");
+    assert_eq!(outline.codepoint, Some('口'));
+    assert_eq!(outline.advance_width, Some(HAN_ADVANCE_WIDTH));
+    assert_eq!(outline.contours.len(), 2);
+
+    let mut cw = 0usize;
+    let mut ccw = 0usize;
+    for contour in &outline.contours {
+        match contour.winding() {
+            Some(llmfont_core::Winding::Clockwise) => cw += 1,
+            Some(llmfont_core::Winding::CounterClockwise) => ccw += 1,
+            None => panic!("contour winding should be defined"),
+        }
+    }
+    assert_eq!(cw, 1);
+    assert_eq!(ccw, 1);
+
+    let opts = llmfont_core::RasterOptions {
+        width: 96,
+        height: 96,
+        view_box: llmfont_core::BBox::new(
+            0.0,
+            llmfont_core::CANONICAL_DESCENDER,
+            llmfont_core::CANONICAL_UPEM,
+            llmfont_core::CANONICAL_ASCENDER,
+        ),
+        supersample: 4,
+    };
+    let rendered = llmfont_core::rasterize_outline(&outline, &opts).expect("rasterize outline");
+    let iou = rendered.iou(&bitmap, 128).expect("compute IoU");
+    assert!(iou >= 0.95, "expected direct trace IoU >= 0.95, got {iou}");
+
+    let blank = GrayBitmap::new(96, 96).unwrap();
+    assert!(matches!(
+        vectorizer.vectorize_gray_bitmap(&blank, '口'),
+        Err(VecError::SourceUnusable { .. })
+    ));
+}

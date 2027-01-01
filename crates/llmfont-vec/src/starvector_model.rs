@@ -2,7 +2,9 @@ use std::path::Path;
 
 use llmfont_core::RawOutline;
 use llmfont_img::NormalizedSampleImage;
-use llmfont_mlx::{eval_all, release_stage_and_clear, Array, DType, SafetensorsAsset};
+use llmfont_mlx::{
+    eval_all, release_stage_and_clear, Array, DType, Device, SafetensorsAsset, TensorSource,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VecError, VecResult};
@@ -264,8 +266,24 @@ pub struct LmLayerWeights {
     pub c_proj_b: Array,
 }
 
-fn load_tensor(asset: &SafetensorsAsset, key: &str, dtype_override: Option<DType>) -> VecResult<Array> {
-    let arr = asset.load_array(key)?;
+fn default_load_device() -> VecResult<Device> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Ok(Device::default_device()?)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        Ok(Device)
+    }
+}
+
+fn load_tensor(
+    source: &mut dyn TensorSource,
+    key: &str,
+    device: &Device,
+    dtype_override: Option<DType>,
+) -> VecResult<Array> {
+    let arr = source.load_tensor(key, device)?;
     match dtype_override {
         Some(dt) if arr.dtype() != dt => Ok(arr.astype(dt)?),
         _ => Ok(arr),
@@ -285,24 +303,39 @@ impl StarVectorModel {
         let dir = model_dir.as_ref();
         let config = StarVectorModelConfig::from_model_dir(dir)?;
         let tokenizer = StarVectorTokenizer::from_model_dir(dir)?;
-        let asset = SafetensorsAsset::open(dir)?;
-        validate_starvector_contract(&config, &tokenizer, &asset)?;
+        let mut asset = SafetensorsAsset::open(dir)?;
+        Self::load_from_source(config, tokenizer, &mut asset, dtype_override)
+    }
+
+    /// Load and cross-check StarVector weights from any [`TensorSource`] (sharded safetensors
+    /// on disk or an in-memory test fixture).
+    pub fn load_from_source(
+        config: StarVectorModelConfig,
+        tokenizer: StarVectorTokenizer,
+        source: &mut dyn TensorSource,
+        dtype_override: Option<DType>,
+    ) -> VecResult<Self> {
+        validate_starvector_contract(&config, &tokenizer, source)?;
+        let device = default_load_device()?;
 
         let patch_oihw = load_tensor(
-            &asset,
+            source,
             "model.image_encoder.visual_encoder.embeddings.patch_embedding.weight",
+            &device,
             dtype_override,
         )?;
         // MLX conv2d expects OHWI layout while PyTorch stores OIHW.
         let patch_emb_weight = patch_oihw.transpose_axes(&[0, 2, 3, 1])?.contiguous()?;
         let patch_emb_bias = load_tensor(
-            &asset,
+            source,
             "model.image_encoder.visual_encoder.embeddings.patch_embedding.bias",
+            &device,
             dtype_override,
         )?;
         let pos_emb = load_tensor(
-            &asset,
+            source,
             "model.image_encoder.visual_encoder.embeddings.position_embedding.weight",
+            &device,
             dtype_override,
         )?;
 
@@ -310,81 +343,87 @@ impl StarVectorModel {
         for l in 0..config.vision_num_layers {
             let p = format!("model.image_encoder.visual_encoder.encoder.layers.{l}");
             vision_layers.push(VisionLayerWeights {
-                ln1_w: load_tensor(&asset, &format!("{p}.layer_norm1.weight"), dtype_override)?,
-                ln1_b: load_tensor(&asset, &format!("{p}.layer_norm1.bias"), dtype_override)?,
-                q_w: load_tensor(&asset, &format!("{p}.self_attn.q_proj.weight"), dtype_override)?,
-                q_b: load_tensor(&asset, &format!("{p}.self_attn.q_proj.bias"), dtype_override)?,
-                k_w: load_tensor(&asset, &format!("{p}.self_attn.k_proj.weight"), dtype_override)?,
-                k_b: load_tensor(&asset, &format!("{p}.self_attn.k_proj.bias"), dtype_override)?,
-                v_w: load_tensor(&asset, &format!("{p}.self_attn.v_proj.weight"), dtype_override)?,
-                v_b: load_tensor(&asset, &format!("{p}.self_attn.v_proj.bias"), dtype_override)?,
-                out_w: load_tensor(&asset, &format!("{p}.self_attn.out_proj.weight"), dtype_override)?,
-                out_b: load_tensor(&asset, &format!("{p}.self_attn.out_proj.bias"), dtype_override)?,
-                ln2_w: load_tensor(&asset, &format!("{p}.layer_norm2.weight"), dtype_override)?,
-                ln2_b: load_tensor(&asset, &format!("{p}.layer_norm2.bias"), dtype_override)?,
-                fc1_w: load_tensor(&asset, &format!("{p}.mlp.fc1.weight"), dtype_override)?,
-                fc1_b: load_tensor(&asset, &format!("{p}.mlp.fc1.bias"), dtype_override)?,
-                fc2_w: load_tensor(&asset, &format!("{p}.mlp.fc2.weight"), dtype_override)?,
-                fc2_b: load_tensor(&asset, &format!("{p}.mlp.fc2.bias"), dtype_override)?,
+                ln1_w: load_tensor(source, &format!("{p}.layer_norm1.weight"), &device, dtype_override)?,
+                ln1_b: load_tensor(source, &format!("{p}.layer_norm1.bias"), &device, dtype_override)?,
+                q_w: load_tensor(source, &format!("{p}.self_attn.q_proj.weight"), &device, dtype_override)?,
+                q_b: load_tensor(source, &format!("{p}.self_attn.q_proj.bias"), &device, dtype_override)?,
+                k_w: load_tensor(source, &format!("{p}.self_attn.k_proj.weight"), &device, dtype_override)?,
+                k_b: load_tensor(source, &format!("{p}.self_attn.k_proj.bias"), &device, dtype_override)?,
+                v_w: load_tensor(source, &format!("{p}.self_attn.v_proj.weight"), &device, dtype_override)?,
+                v_b: load_tensor(source, &format!("{p}.self_attn.v_proj.bias"), &device, dtype_override)?,
+                out_w: load_tensor(source, &format!("{p}.self_attn.out_proj.weight"), &device, dtype_override)?,
+                out_b: load_tensor(source, &format!("{p}.self_attn.out_proj.bias"), &device, dtype_override)?,
+                ln2_w: load_tensor(source, &format!("{p}.layer_norm2.weight"), &device, dtype_override)?,
+                ln2_b: load_tensor(source, &format!("{p}.layer_norm2.bias"), &device, dtype_override)?,
+                fc1_w: load_tensor(source, &format!("{p}.mlp.fc1.weight"), &device, dtype_override)?,
+                fc1_b: load_tensor(source, &format!("{p}.mlp.fc1.bias"), &device, dtype_override)?,
+                fc2_w: load_tensor(source, &format!("{p}.mlp.fc2.weight"), &device, dtype_override)?,
+                fc2_b: load_tensor(source, &format!("{p}.mlp.fc2.bias"), &device, dtype_override)?,
             });
         }
         let vision_post_ln_w = load_tensor(
-            &asset,
+            source,
             "model.image_encoder.visual_encoder.post_layernorm.weight",
+            &device,
             dtype_override,
         )?;
         let vision_post_ln_b = load_tensor(
-            &asset,
+            source,
             "model.image_encoder.visual_encoder.post_layernorm.bias",
+            &device,
             dtype_override,
         )?;
 
-        let adapter_fc_w = load_tensor(&asset, "model.image_projection.c_fc.weight", dtype_override)?;
-        let adapter_fc_b = load_tensor(&asset, "model.image_projection.c_fc.bias", dtype_override)?;
-        let adapter_proj_w = load_tensor(&asset, "model.image_projection.c_proj.weight", dtype_override)?;
-        let adapter_proj_b = load_tensor(&asset, "model.image_projection.c_proj.bias", dtype_override)?;
-        let adapter_norm_w = load_tensor(&asset, "model.image_projection.norm.weight", dtype_override)?;
-        let adapter_norm_b = load_tensor(&asset, "model.image_projection.norm.bias", dtype_override)?;
+        let adapter_fc_w = load_tensor(source, "model.image_projection.c_fc.weight", &device, dtype_override)?;
+        let adapter_fc_b = load_tensor(source, "model.image_projection.c_fc.bias", &device, dtype_override)?;
+        let adapter_proj_w = load_tensor(source, "model.image_projection.c_proj.weight", &device, dtype_override)?;
+        let adapter_proj_b = load_tensor(source, "model.image_projection.c_proj.bias", &device, dtype_override)?;
+        let adapter_norm_w = load_tensor(source, "model.image_projection.norm.weight", &device, dtype_override)?;
+        let adapter_norm_b = load_tensor(source, "model.image_projection.norm.bias", &device, dtype_override)?;
 
-        let embed_tokens = load_tensor(&asset, EMBED_TOKENS_KEY, dtype_override)?;
+        let embed_tokens = load_tensor(source, EMBED_TOKENS_KEY, &device, dtype_override)?;
         let mut lm_layers = Vec::with_capacity(config.num_hidden_layers);
         for l in 0..config.num_hidden_layers {
             let p = format!("model.svg_transformer.transformer.model.layers.{l}");
             lm_layers.push(LmLayerWeights {
-                input_ln_w: load_tensor(&asset, &format!("{p}.input_layernorm.weight"), dtype_override)?,
-                input_ln_b: load_tensor(&asset, &format!("{p}.input_layernorm.bias"), dtype_override)?,
-                q_w: load_tensor(&asset, &format!("{p}.self_attn.q_proj.weight"), dtype_override)?,
-                q_b: load_tensor(&asset, &format!("{p}.self_attn.q_proj.bias"), dtype_override)?,
-                k_w: load_tensor(&asset, &format!("{p}.self_attn.k_proj.weight"), dtype_override)?,
-                k_b: load_tensor(&asset, &format!("{p}.self_attn.k_proj.bias"), dtype_override)?,
-                v_w: load_tensor(&asset, &format!("{p}.self_attn.v_proj.weight"), dtype_override)?,
-                v_b: load_tensor(&asset, &format!("{p}.self_attn.v_proj.bias"), dtype_override)?,
-                o_w: load_tensor(&asset, &format!("{p}.self_attn.o_proj.weight"), dtype_override)?,
-                o_b: load_tensor(&asset, &format!("{p}.self_attn.o_proj.bias"), dtype_override)?,
+                input_ln_w: load_tensor(source, &format!("{p}.input_layernorm.weight"), &device, dtype_override)?,
+                input_ln_b: load_tensor(source, &format!("{p}.input_layernorm.bias"), &device, dtype_override)?,
+                q_w: load_tensor(source, &format!("{p}.self_attn.q_proj.weight"), &device, dtype_override)?,
+                q_b: load_tensor(source, &format!("{p}.self_attn.q_proj.bias"), &device, dtype_override)?,
+                k_w: load_tensor(source, &format!("{p}.self_attn.k_proj.weight"), &device, dtype_override)?,
+                k_b: load_tensor(source, &format!("{p}.self_attn.k_proj.bias"), &device, dtype_override)?,
+                v_w: load_tensor(source, &format!("{p}.self_attn.v_proj.weight"), &device, dtype_override)?,
+                v_b: load_tensor(source, &format!("{p}.self_attn.v_proj.bias"), &device, dtype_override)?,
+                o_w: load_tensor(source, &format!("{p}.self_attn.o_proj.weight"), &device, dtype_override)?,
+                o_b: load_tensor(source, &format!("{p}.self_attn.o_proj.bias"), &device, dtype_override)?,
                 post_ln_w: load_tensor(
-                    &asset,
+                    source,
                     &format!("{p}.post_attention_layernorm.weight"),
+                    &device,
                     dtype_override,
                 )?,
                 post_ln_b: load_tensor(
-                    &asset,
+                    source,
                     &format!("{p}.post_attention_layernorm.bias"),
+                    &device,
                     dtype_override,
                 )?,
-                c_fc_w: load_tensor(&asset, &format!("{p}.mlp.c_fc.weight"), dtype_override)?,
-                c_fc_b: load_tensor(&asset, &format!("{p}.mlp.c_fc.bias"), dtype_override)?,
-                c_proj_w: load_tensor(&asset, &format!("{p}.mlp.c_proj.weight"), dtype_override)?,
-                c_proj_b: load_tensor(&asset, &format!("{p}.mlp.c_proj.bias"), dtype_override)?,
+                c_fc_w: load_tensor(source, &format!("{p}.mlp.c_fc.weight"), &device, dtype_override)?,
+                c_fc_b: load_tensor(source, &format!("{p}.mlp.c_fc.bias"), &device, dtype_override)?,
+                c_proj_w: load_tensor(source, &format!("{p}.mlp.c_proj.weight"), &device, dtype_override)?,
+                c_proj_b: load_tensor(source, &format!("{p}.mlp.c_proj.bias"), &device, dtype_override)?,
             });
         }
         let lm_norm_w = load_tensor(
-            &asset,
+            source,
             "model.svg_transformer.transformer.model.norm.weight",
+            &device,
             dtype_override,
         )?;
         let lm_norm_b = load_tensor(
-            &asset,
+            source,
             "model.svg_transformer.transformer.model.norm.bias",
+            &device,
             dtype_override,
         )?;
 

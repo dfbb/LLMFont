@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::checkpoint::{CheckpointArchive, TensorMeta};
 use crate::pickle::CheckpointLimits;
-use crate::{Array, DType, MlxError, MlxResult};
+use crate::{Array, DType, Device, MlxError, MlxResult, TensorSource};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -73,7 +73,7 @@ fn validate_shard_filename(name: &str) -> MlxResult<()> {
     Ok(())
 }
 
-fn checked_nbytes(shape: &[usize], dtype: DType, name: &str) -> MlxResult<u64> {
+pub(crate) fn checked_nbytes(shape: &[usize], dtype: DType, name: &str) -> MlxResult<u64> {
     let numel = shape.iter().try_fold(1u64, |acc, &d| {
         acc.checked_mul(d as u64).ok_or_else(|| {
             MlxError::Safetensors(format!("tensor {name:?} shape overflows u64: {shape:?}"))
@@ -441,6 +441,63 @@ impl SafetensorsAsset {
     }
 }
 
+impl TensorSource for SafetensorsAsset {
+    fn tensor_names(&self) -> Vec<String> {
+        self.tensors.keys().cloned().collect()
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    fn tensor_info(&self, name: &str) -> MlxResult<TensorMeta> {
+        self.tensors
+            .get(name)
+            .map(|loc| loc.meta.clone())
+            .ok_or_else(|| MlxError::Safetensors(format!("tensor not found: {name:?}")))
+    }
+
+    fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+
+    fn read_tensor_bytes(&mut self, name: &str) -> MlxResult<Vec<u8>> {
+        SafetensorsAsset::read_tensor_bytes(self, name)
+    }
+
+    fn load_tensor(&mut self, name: &str, device: &Device) -> MlxResult<Array> {
+        let _ = device;
+        self.load_array(name)
+    }
+}
+
+impl TensorSource for &SafetensorsAsset {
+    fn tensor_names(&self) -> Vec<String> {
+        TensorSource::tensor_names(*self)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        TensorSource::contains(*self, name)
+    }
+
+    fn tensor_info(&self, name: &str) -> MlxResult<TensorMeta> {
+        TensorSource::tensor_info(*self, name)
+    }
+
+    fn metadata(&self) -> &BTreeMap<String, String> {
+        TensorSource::metadata(*self)
+    }
+
+    fn read_tensor_bytes(&mut self, name: &str) -> MlxResult<Vec<u8>> {
+        SafetensorsAsset::read_tensor_bytes(self, name)
+    }
+
+    fn load_tensor(&mut self, name: &str, device: &Device) -> MlxResult<Array> {
+        let _ = device;
+        self.load_array(name)
+    }
+}
+
 /// Borrowed contiguous tensor descriptor for writing `.safetensors` files.
 pub struct SafetensorsTensorWrite<'a> {
     pub name: &'a str,
@@ -674,6 +731,16 @@ pub struct CacheResult {
     pub tensor_count: usize,
 }
 
+/// Verified on-disk metadata returned by [`SafetensorsCache::verify_cached`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedSafetensorsStatus {
+    pub path: PathBuf,
+    pub cache_key: String,
+    pub cache_sha256: String,
+    pub byte_len: u64,
+    pub tensor_count: usize,
+}
+
 /// Content-hashed atomic local `.safetensors` cache for converted `.ckpt` / `.pth` checkpoints.
 #[derive(Debug, Clone)]
 pub struct SafetensorsCache {
@@ -694,6 +761,73 @@ impl SafetensorsCache {
         self
     }
 
+    /// Verifies both `{cache_key}.safetensors` and `{cache_key}.meta.json` (`schema_version`,
+    /// `source_hash`, `byte_len`, `cache_sha256`, and safetensors header/`tensor_count`).
+    pub fn verify_cached(&self, cache_key: &str) -> MlxResult<CachedSafetensorsStatus> {
+        validate_shard_filename(cache_key)?;
+        let data_path = self.cache_dir.join(format!("{cache_key}.safetensors"));
+        let meta_path = self.cache_dir.join(format!("{cache_key}.meta.json"));
+        if !data_path.is_file() {
+            return Err(MlxError::Safetensors(format!(
+                "missing cached safetensors {}",
+                data_path.display()
+            )));
+        }
+        if !meta_path.is_file() {
+            return Err(MlxError::Safetensors(format!(
+                "missing cached safetensors metadata {}",
+                meta_path.display()
+            )));
+        }
+        let raw_meta = fs::read(&meta_path)?;
+        let manifest: CacheManifest = serde_json::from_slice(&raw_meta).map_err(|e| {
+            MlxError::Safetensors(format!(
+                "invalid cached safetensors metadata {}: {e}",
+                meta_path.display()
+            ))
+        })?;
+        if manifest.schema_version != CACHE_MANIFEST_SCHEMA_VERSION {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors schema mismatch (expected {CACHE_MANIFEST_SCHEMA_VERSION}, got {})",
+                manifest.schema_version
+            )));
+        }
+        if manifest.source_hash != cache_key {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors source_hash mismatch (expected {cache_key}, got {})",
+                manifest.source_hash
+            )));
+        }
+        let (byte_len, actual_sha) = sha256_file_streaming(&data_path)?;
+        if byte_len != manifest.byte_len {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors byte length mismatch (expected {}, got {byte_len})",
+                manifest.byte_len
+            )));
+        }
+        if actual_sha != manifest.cache_sha256 {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors SHA-256 mismatch (expected {}, got {actual_sha})",
+                manifest.cache_sha256
+            )));
+        }
+        let asset = SafetensorsAsset::open_with_limits(&data_path, &self.limits)?;
+        let actual_tensors = asset.tensor_names().len();
+        if actual_tensors != manifest.tensor_count {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors tensor_count mismatch (expected {}, got {actual_tensors})",
+                manifest.tensor_count
+            )));
+        }
+        Ok(CachedSafetensorsStatus {
+            path: data_path,
+            cache_key: cache_key.to_string(),
+            cache_sha256: manifest.cache_sha256,
+            byte_len,
+            tensor_count: manifest.tensor_count,
+        })
+    }
+
     pub fn ensure_checkpoint_cached(&self, ckpt_path: impl AsRef<Path>) -> MlxResult<CacheResult> {
         let ckpt_path = ckpt_path.as_ref();
         fs::create_dir_all(&self.cache_dir)?;
@@ -701,29 +835,13 @@ impl SafetensorsCache {
         let data_path = self.cache_dir.join(format!("{cache_key}.safetensors"));
         let meta_path = self.cache_dir.join(format!("{cache_key}.meta.json"));
 
-        if data_path.exists() && meta_path.exists() {
-            if let Ok(raw_meta) = fs::read(&meta_path) {
-                if let Ok(manifest) = serde_json::from_slice::<CacheManifest>(&raw_meta) {
-                    if manifest.schema_version == CACHE_MANIFEST_SCHEMA_VERSION
-                        && manifest.source_hash == cache_key
-                    {
-                        if let Ok((len, digest)) = sha256_file_streaming(&data_path) {
-                            if len == manifest.byte_len
-                                && digest == manifest.cache_sha256
-                                && SafetensorsAsset::open_with_limits(&data_path, &self.limits)
-                                    .is_ok()
-                            {
-                                return Ok(CacheResult {
-                                    path: data_path,
-                                    cache_key,
-                                    cache_hit: true,
-                                    tensor_count: manifest.tensor_count,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+        if let Ok(status) = self.verify_cached(&cache_key) {
+            return Ok(CacheResult {
+                path: status.path,
+                cache_key: status.cache_key,
+                cache_hit: true,
+                tensor_count: status.tensor_count,
+            });
         }
 
         let mut arch = CheckpointArchive::open_with_limits(

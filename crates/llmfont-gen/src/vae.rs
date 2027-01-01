@@ -5,14 +5,14 @@
 
 use std::collections::BTreeMap;
 
-use llmfont_mlx::{Array, CheckpointArchive, DType, SafetensorsAsset};
+use llmfont_mlx::{Array, DType, TensorSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::codec::ElementType;
 use crate::error::{GenError, GenResult};
 use crate::weights::{
-    validate_specs, verify_pad_zero_invariant, SafetensorsRef, TensorSpec, WeightSource,
+    load_array_from_source, validate_specs, verify_pad_zero_invariant, TensorSpec,
 };
 
 /// Configuration for `FVF-VAE`.
@@ -208,25 +208,40 @@ struct ModernBert {
 }
 
 impl ModernBert {
-    fn load(source: &mut impl WeightSource, prefix: &str, num_layers: usize) -> GenResult<Self> {
-        let emb_norm = source.load_array(&format!("{prefix}.embeddings.norm.weight"))?;
+    fn load(source: &mut dyn TensorSource, prefix: &str, num_layers: usize) -> GenResult<Self> {
+        let emb_norm = load_array_from_source(source, &format!("{prefix}.embeddings.norm.weight"))?;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let attn_norm = if i > 0 {
-                Some(source.load_array(&format!("{prefix}.layers.{i}.attn_norm.weight"))?)
+                Some(load_array_from_source(
+                    source,
+                    &format!("{prefix}.layers.{i}.attn_norm.weight"),
+                )?)
             } else {
                 None
             };
             layers.push(ModernBertLayer {
                 attn_norm,
-                wqkv: source.load_array(&format!("{prefix}.layers.{i}.attn.Wqkv.weight"))?,
-                wo_attn: source.load_array(&format!("{prefix}.layers.{i}.attn.Wo.weight"))?,
-                mlp_norm: source.load_array(&format!("{prefix}.layers.{i}.mlp_norm.weight"))?,
-                wi: source.load_array(&format!("{prefix}.layers.{i}.mlp.Wi.weight"))?,
-                wo_mlp: source.load_array(&format!("{prefix}.layers.{i}.mlp.Wo.weight"))?,
+                wqkv: load_array_from_source(
+                    source,
+                    &format!("{prefix}.layers.{i}.attn.Wqkv.weight"),
+                )?,
+                wo_attn: load_array_from_source(
+                    source,
+                    &format!("{prefix}.layers.{i}.attn.Wo.weight"),
+                )?,
+                mlp_norm: load_array_from_source(
+                    source,
+                    &format!("{prefix}.layers.{i}.mlp_norm.weight"),
+                )?,
+                wi: load_array_from_source(source, &format!("{prefix}.layers.{i}.mlp.Wi.weight"))?,
+                wo_mlp: load_array_from_source(
+                    source,
+                    &format!("{prefix}.layers.{i}.mlp.Wo.weight"),
+                )?,
             });
         }
-        let final_norm = source.load_array(&format!("{prefix}.final_norm.weight"))?;
+        let final_norm = load_array_from_source(source, &format!("{prefix}.final_norm.weight"))?;
         Ok(Self {
             emb_norm,
             layers,
@@ -318,19 +333,9 @@ pub struct FvfVae {
 }
 
 impl FvfVae {
-    /// Load `FVF-VAE` weights directly from a `CheckpointArchive` (`.ckpt`).
+    /// Load `FVF-VAE` weights from any `llmfont_mlx::TensorSource` (`.ckpt`, `.safetensors`, or in-memory).
     /// Strictly validates shapes, dtypes, `max_len` metadata, and `ElementType::Pad == 0`.
-    pub fn from_checkpoint(archive: &mut CheckpointArchive, cfg: FvfVaeConfig) -> GenResult<Self> {
-        Self::from_source(archive, cfg)
-    }
-
-    /// Load `FVF-VAE` weights directly from a native/converted `SafetensorsAsset`.
-    pub fn from_safetensors(asset: &SafetensorsAsset, cfg: FvfVaeConfig) -> GenResult<Self> {
-        let mut wrapped = SafetensorsRef(asset);
-        Self::from_source(&mut wrapped, cfg)
-    }
-
-    fn from_source(source: &mut impl WeightSource, cfg: FvfVaeConfig) -> GenResult<Self> {
+    pub fn from_source(source: &mut dyn TensorSource, cfg: FvfVaeConfig) -> GenResult<Self> {
         cfg.validate()?;
         let specs = expected_vae_specs(&cfg);
         validate_specs(source, &specs, Some(cfg.max_len))?;
@@ -339,20 +344,26 @@ impl FvfVae {
         verify_pad_zero_invariant(&type_emb_cpu, ElementType::COUNT, cfg.d_model)?;
 
         Ok(Self {
-            latent_token: source.load_array("vae.encoder.latent_token")?,
-            type_embedding: source.load_array("vae.encoder.embed.type_embedding.weight")?,
-            coord_projection: source.load_array("vae.encoder.embed.coord_projection.weight")?,
+            latent_token: load_array_from_source(source, "vae.encoder.latent_token")?,
+            type_embedding: load_array_from_source(
+                source,
+                "vae.encoder.embed.type_embedding.weight",
+            )?,
+            coord_projection: load_array_from_source(
+                source,
+                "vae.encoder.embed.coord_projection.weight",
+            )?,
             enc_transformer: ModernBert::load(source, "vae.encoder.transformer", cfg.num_layers)?,
-            to_moments_w: source.load_array("vae.encoder.to_moments.weight")?,
-            to_moments_b: source.load_array("vae.encoder.to_moments.bias")?,
-            from_latent_w: source.load_array("vae.decoder.from_latent.weight")?,
-            from_latent_b: source.load_array("vae.decoder.from_latent.bias")?,
-            mask_token: source.load_array("vae.decoder.mask_token")?,
+            to_moments_w: load_array_from_source(source, "vae.encoder.to_moments.weight")?,
+            to_moments_b: load_array_from_source(source, "vae.encoder.to_moments.bias")?,
+            from_latent_w: load_array_from_source(source, "vae.decoder.from_latent.weight")?,
+            from_latent_b: load_array_from_source(source, "vae.decoder.from_latent.bias")?,
+            mask_token: load_array_from_source(source, "vae.decoder.mask_token")?,
             dec_transformer: ModernBert::load(source, "vae.decoder.transformer", cfg.num_layers)?,
-            type_head_w: source.load_array("vae.decoder.unembed.type_head.weight")?,
-            type_head_b: source.load_array("vae.decoder.unembed.type_head.bias")?,
-            coord_head_w: source.load_array("vae.decoder.unembed.coord_head.weight")?,
-            coord_head_b: source.load_array("vae.decoder.unembed.coord_head.bias")?,
+            type_head_w: load_array_from_source(source, "vae.decoder.unembed.type_head.weight")?,
+            type_head_b: load_array_from_source(source, "vae.decoder.unembed.type_head.bias")?,
+            coord_head_w: load_array_from_source(source, "vae.decoder.unembed.coord_head.weight")?,
+            coord_head_b: load_array_from_source(source, "vae.decoder.unembed.coord_head.bias")?,
             cfg,
         })
     }

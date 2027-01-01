@@ -10,7 +10,7 @@ use llmfont_core::{rasterize_outline, CanonicalGlyph, KangxiSvgIndex, RasterOpti
 use llmfont_mlx::{
     eval_all, memory_stats, value_and_grad, write_safetensors_atomic, AdamW, AdamWConfig,
     AdamWStateSnapshot, Array, DType, MemoryBackoffConfig, MemoryPressureController,
-    SafetensorsAsset, SafetensorsTensorWrite,
+    SafetensorsAsset, SafetensorsTensorWrite, TensorSource,
 };
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use serde::{Deserialize, Serialize};
@@ -618,7 +618,7 @@ fn load_vae_training_checkpoint_inner(
         }
     }
 
-    let asset = SafetensorsAsset::open(&weights_path)?;
+    let mut asset = SafetensorsAsset::open(&weights_path)?;
     let meta = asset.metadata();
     let check_meta = |key: &str, expected: &str| -> GenResult<()> {
         let got = meta.get(key).map(String::as_str);
@@ -638,32 +638,28 @@ fn load_vae_training_checkpoint_inner(
     check_meta("dataset_cursor", &state.dataset_cursor.to_string())?;
     check_meta(PROMOTION_STATUS_KEY, &state.promotion_status)?;
 
-    let vae = FvfVae::from_safetensors(&asset, expected_cfg)?;
+    let vae = FvfVae::from_source(&mut asset, expected_cfg)?;
     let optimizer = AdamW::from_snapshot(adamw_cfg, &state.adamw)?;
     Ok((vae, optimizer, state))
 }
 
-/// Load a production `FvfVae` from `.safetensors`, strictly rejecting extended (`max_len > 256`)
+/// Load a production `FvfVae` from any `TensorSource`, strictly rejecting extended (`max_len > 256`)
 /// checkpoints that have not passed the mandatory 3-part promotion gate.
-pub fn load_production_vae_from_safetensors(
-    asset: &SafetensorsAsset,
+pub fn load_production_vae(
+    source: &mut dyn TensorSource,
     cfg: FvfVaeConfig,
 ) -> GenResult<FvfVae> {
-    let meta_max_len = asset
-        .metadata()
-        .get("max_len")
-        .and_then(|s| s.parse::<usize>().ok())
-        .ok_or_else(|| {
-            GenError::WeightMismatch("production VAE safetensors missing metadata max_len".into())
-        })?;
+    let meta_max_len = crate::weights::metadata_max_len(source).ok_or_else(|| {
+        GenError::WeightMismatch("production VAE source missing metadata max_len".into())
+    })?;
     if meta_max_len != cfg.max_len {
         return Err(GenError::WeightMismatch(format!(
-            "configured max_len={} does not match safetensors metadata max_len={meta_max_len}",
+            "configured max_len={} does not match source metadata max_len={meta_max_len}",
             cfg.max_len
         )));
     }
     if cfg.max_len > 256 {
-        let status = asset
+        let status = source
             .metadata()
             .get(PROMOTION_STATUS_KEY)
             .map(String::as_str);
@@ -674,7 +670,7 @@ pub fn load_production_vae_from_safetensors(
             )));
         }
     }
-    FvfVae::from_safetensors(asset, cfg)
+    FvfVae::from_source(source, cfg)
 }
 
 /// Mark a candidate extended VAE checkpoint as `"promoted"` ONLY when `gate_report.passed == true`.

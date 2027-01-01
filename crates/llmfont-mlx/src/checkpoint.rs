@@ -10,7 +10,7 @@ use zip::CompressionMethod;
 use zip::ZipArchive;
 
 use crate::pickle::{parse_pickle_ast, ByteOrder, CheckpointLimits, TensorDescriptor};
-use crate::{Array, DType, MlxError, MlxResult};
+use crate::{Array, DType, Device, MlxError, MlxResult, TensorSource};
 
 /// Byte-order handling policy when reading raw PyTorch storage buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +104,28 @@ fn swap_endianness_in_place(bytes: &mut [u8], elem_size: usize) {
     }
 }
 
+fn build_checkpoint_metadata(
+    hyper_parameters: &BTreeMap<String, serde_json::Value>,
+) -> MlxResult<BTreeMap<String, String>> {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("source_format".to_string(), "pytorch-zip64-ast".to_string());
+    let max_len = hyper_parameters
+        .get("vae_checkpoint")
+        .and_then(|v| v.get("max_len"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| hyper_parameters.get("max_len").and_then(|v| v.as_u64()));
+    if let Some(max_len) = max_len {
+        metadata.insert("max_len".to_string(), max_len.to_string());
+    }
+    if !hyper_parameters.is_empty() {
+        metadata.insert(
+            "hyper_parameters".to_string(),
+            serde_json::to_string(hyper_parameters)?,
+        );
+    }
+    Ok(metadata)
+}
+
 /// Safe pure-Rust reader over ZIP/ZIP64 PyTorch `.ckpt` / `.pth` archives.
 pub struct CheckpointArchive {
     archive: ZipArchive<BufReader<File>>,
@@ -115,6 +137,7 @@ pub struct CheckpointArchive {
     descriptors: BTreeMap<String, TensorDescriptor>,
     metas: BTreeMap<String, TensorMeta>,
     hyper_parameters: BTreeMap<String, serde_json::Value>,
+    metadata: BTreeMap<String, String>,
     ignored_metadata_keys: Vec<String>,
 }
 
@@ -242,6 +265,8 @@ impl CheckpointArchive {
             );
         }
 
+        let metadata = build_checkpoint_metadata(&parsed.hyper_parameters)?;
+
         Ok(Self {
             archive,
             raw_file,
@@ -252,6 +277,7 @@ impl CheckpointArchive {
             descriptors: parsed.tensors,
             metas,
             hyper_parameters: parsed.hyper_parameters,
+            metadata,
             ignored_metadata_keys: parsed.ignored_metadata_keys,
         })
     }
@@ -355,6 +381,10 @@ impl CheckpointArchive {
 
     pub fn hyper_parameters(&self) -> &BTreeMap<String, serde_json::Value> {
         &self.hyper_parameters
+    }
+
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
     }
 
     pub fn ignored_metadata_keys(&self) -> &[String] {
@@ -493,23 +523,7 @@ impl CheckpointArchive {
     /// Streams all tensors in contiguous native-endian layout to an atomic `.safetensors` file.
     pub fn convert_to_safetensors(&mut self, out_path: impl AsRef<Path>) -> MlxResult<()> {
         let metas: Vec<TensorMeta> = self.metas.values().cloned().collect();
-        let mut metadata = BTreeMap::new();
-        metadata.insert("source_format".to_string(), "pytorch-zip64-ast".to_string());
-        let max_len = self
-            .hyper_parameters
-            .get("vae_checkpoint")
-            .and_then(|v| v.get("max_len"))
-            .and_then(|v| v.as_u64())
-            .or_else(|| self.hyper_parameters.get("max_len").and_then(|v| v.as_u64()));
-        if let Some(max_len) = max_len {
-            metadata.insert("max_len".to_string(), max_len.to_string());
-        }
-        if !self.hyper_parameters.is_empty() {
-            metadata.insert(
-                "hyper_parameters".to_string(),
-                serde_json::to_string(&self.hyper_parameters)?,
-            );
-        }
+        let metadata = self.metadata.clone();
         let _ = crate::safetensors_io::write_safetensors_streaming(
             out_path.as_ref(),
             &metas,
@@ -522,5 +536,35 @@ impl CheckpointArchive {
             },
         )?;
         Ok(())
+    }
+}
+
+impl TensorSource for CheckpointArchive {
+    fn tensor_names(&self) -> Vec<String> {
+        self.metas.keys().cloned().collect()
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.metas.contains_key(name)
+    }
+
+    fn tensor_info(&self, name: &str) -> MlxResult<TensorMeta> {
+        self.metas
+            .get(name)
+            .cloned()
+            .ok_or_else(|| MlxError::Checkpoint(format!("tensor not found: {name:?}")))
+    }
+
+    fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+
+    fn read_tensor_bytes(&mut self, name: &str) -> MlxResult<Vec<u8>> {
+        CheckpointArchive::read_tensor_bytes(self, name)
+    }
+
+    fn load_tensor(&mut self, name: &str, device: &Device) -> MlxResult<Array> {
+        let _ = device;
+        self.load_array(name)
     }
 }

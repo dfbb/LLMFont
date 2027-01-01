@@ -215,6 +215,10 @@ pub struct ValidateArgs {
     /// Optional explicit `FlowVecFont-REF/XL` safetensors path (otherwise uses workspace asset).
     #[arg(long)]
     pub flowvecfont_ckpt: Option<PathBuf>,
+    /// Optional promoted extended (`512` or `1024`) `FVF-VAE` safetensors checkpoint
+    /// (auto-discovered from workspace assets when omitted).
+    #[arg(long)]
+    pub extended_vae: Option<PathBuf>,
     /// Explicitly opt in to non-commercial FontDiffuser generator comparison.
     #[cfg(feature = "fontdiffuser")]
     #[arg(long, value_enum, default_value_t = GeneratorChoice::Flowvecfont)]
@@ -411,6 +415,12 @@ pub struct BenchmarkArgs {
     /// Optional `FlowVecFont-REF/XL` safetensors checkpoint for live 5-style evaluation.
     #[arg(long)]
     pub flowvecfont_ckpt: Option<PathBuf>,
+    /// Optional workspace directory used to auto-discover promoted extended (`512`/`1024`) VAE assets.
+    #[arg(long)]
+    pub work_dir: Option<PathBuf>,
+    /// Optional promoted extended (`512` or `1024`) `FVF-VAE` safetensors checkpoint.
+    #[arg(long)]
+    pub extended_vae: Option<PathBuf>,
     /// Optional GlyphWiki closure index `.kidx` for real `StructuralSkeleton` / Quality Gate checks.
     #[arg(long)]
     pub glyphwiki_index: Option<PathBuf>,

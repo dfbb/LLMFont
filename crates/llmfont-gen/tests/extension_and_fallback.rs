@@ -7,7 +7,7 @@ use llmfont_core::{
 };
 use llmfont_gen::{
     apply_resampling_directive, build_kangxi_training_split, evaluate_promotion_gate,
-    load_kangxi_excluded_codepoints, load_production_vae_from_safetensors,
+    load_kangxi_excluded_codepoints, load_production_vae,
     reassemble_from_components, render_calibrated_brush_fallback, CodecConfig, ContentRefSlot,
     ContentRefSource, ContentReferenceSet, FrozenFlowCompatMetrics, FvfVaeConfig, GenError,
     LongSeqMetrics, PromotionGateThresholds, SamplingConfig, SelectedStyleReference,
@@ -247,11 +247,11 @@ fn production_vae_loader_rejects_max_len_mismatch_and_unpromoted_extended_weight
         &meta,
     )
     .unwrap();
-    let asset_256 = SafetensorsAsset::open(&tmp).unwrap();
+    let mut asset_256 = SafetensorsAsset::open(&tmp).unwrap();
     let cfg_512 = FvfVaeConfig::default_256().with_max_len(512).unwrap();
     // Rejects naive 256 -> 512 mask_tokens inflation.
     assert!(matches!(
-        load_production_vae_from_safetensors(&asset_256, cfg_512),
+        load_production_vae(&mut asset_256, cfg_512),
         Err(GenError::WeightMismatch(_))
     ));
 
@@ -269,9 +269,9 @@ fn production_vae_loader_rejects_max_len_mismatch_and_unpromoted_extended_weight
         &meta,
     )
     .unwrap();
-    let asset_cand = SafetensorsAsset::open(&tmp).unwrap();
+    let mut asset_cand = SafetensorsAsset::open(&tmp).unwrap();
     assert!(matches!(
-        load_production_vae_from_safetensors(&asset_cand, cfg_512),
+        load_production_vae(&mut asset_cand, cfg_512),
         Err(GenError::WeightMismatch(_))
     ));
     let _ = std::fs::remove_file(&tmp);

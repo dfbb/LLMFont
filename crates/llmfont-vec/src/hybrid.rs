@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{VecError, VecResult};
 use crate::pipeline::{
-    validate_config, vectorize_with_backend, AcceptedSample, FailureStage, SampleAttemptFailure,
+    extract_sample_glyph_with_runner, validate_config, vectorize_with_backend,
     SampleExtractionOutcome, VectorizeConfig, VectorizeMode, VectorizeResult, VectorizerBackend,
 };
 
@@ -212,6 +212,31 @@ pub fn vectorize_hybrid(
     config: &VectorizeConfig,
     policy: &HybridPolicyConfig,
 ) -> VecResult<(VectorizeResult, HybridDecision)> {
+    vectorize_hybrid_with_lazy_starvector(
+        sample,
+        codepoint,
+        source_id,
+        rank,
+        geometric_backend,
+        starvector_backend.mode(),
+        config,
+        policy,
+        |s, ch, sid, r| vectorize_with_backend(s, ch, sid, r, starvector_backend, config),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vectorize_hybrid_with_lazy_starvector(
+    sample: &NormalizedSampleImage,
+    codepoint: char,
+    source_id: impl Into<String>,
+    rank: u32,
+    geometric_backend: &dyn VectorizerBackend,
+    starvector_mode: VectorizeMode,
+    config: &VectorizeConfig,
+    policy: &HybridPolicyConfig,
+    run_starvector: impl FnOnce(&NormalizedSampleImage, char, &str, u32) -> VecResult<VectorizeResult>,
+) -> VecResult<(VectorizeResult, HybridDecision)> {
     validate_config(config)?;
     policy.validate()?;
     let source_id = source_id.into();
@@ -291,23 +316,16 @@ pub fn vectorize_hybrid(
         return Ok((winner, decision));
     }
 
-    let (sv_res, sv_eval) = match vectorize_with_backend(
-        sample,
-        codepoint,
-        &source_id,
-        rank,
-        starvector_backend,
-        config,
-    ) {
+    let (sv_res, sv_eval) = match run_starvector(sample, codepoint, &source_id, rank) {
         Ok(res) => {
             let eval = eval_ok_with_min_iou(&res, config.min_iou);
             (Some(res), eval)
         }
         Err(VecError::VectorizationFailed { reason, .. }) => {
-            (None, eval_err(starvector_backend.mode(), reason))
+            (None, eval_err(starvector_mode, reason))
         }
-        Err(VecError::PathOps(e)) => (None, eval_err(starvector_backend.mode(), e.to_string())),
-        Err(VecError::Core(e)) => (None, eval_err(starvector_backend.mode(), e.to_string())),
+        Err(VecError::PathOps(e)) => (None, eval_err(starvector_mode, e.to_string())),
+        Err(VecError::Core(e)) => (None, eval_err(starvector_mode, e.to_string())),
         Err(err) => return Err(err),
     };
 
@@ -348,84 +366,18 @@ pub fn extract_sample_glyph_hybrid(
     config: &VectorizeConfig,
     policy: &HybridPolicyConfig,
 ) -> VecResult<SampleExtractionOutcome> {
-    validate_config(config)?;
     policy.validate()?;
-    for cand in candidates {
-        if cand.character != codepoint {
-            return Err(VecError::InvalidConfig(format!(
-                "candidate '{}' belongs to U+{:04X}, expected U+{:04X}",
-                cand.source_id, cand.character as u32, codepoint as u32
-            )));
-        }
-    }
-
-    let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by_key(|&i| (!candidates[i].pinned_primary, candidates[i].rank));
-
-    let mut failures = Vec::new();
-    for idx in order {
-        let cand = &candidates[idx];
-        let rank = u32::try_from(cand.rank).map_err(|_| {
-            VecError::InvalidConfig(format!(
-                "rank {} for '{}' exceeds u32::MAX",
-                cand.rank, cand.source_id
-            ))
-        })?;
-        match vectorize_hybrid(
-            &cand.normalized,
-            codepoint,
-            &cand.source_id,
+    extract_sample_glyph_with_runner(codepoint, candidates, config, |sample, ch, sid, rank| {
+        vectorize_hybrid(
+            sample,
+            ch,
+            sid,
             rank,
             geometric_backend,
             starvector_backend,
             config,
             policy,
-        ) {
-            Ok((res, _decision)) => {
-                if res.metrics.iou < config.min_iou {
-                    failures.push(SampleAttemptFailure {
-                        source_id: cand.source_id.clone(),
-                        rank,
-                        stage: FailureStage::QualityCheck,
-                        reason: format!(
-                            "hybrid winner {:?} IoU {:.4} below threshold {:.4}",
-                            res.mode, res.metrics.iou, config.min_iou
-                        ),
-                    });
-                    continue;
-                }
-                return Ok(SampleExtractionOutcome::Accepted(Box::new(AcceptedSample {
-                    glyph: res.glyph,
-                    source_id: cand.source_id.clone(),
-                    rank,
-                    mode: res.mode,
-                    metrics: res.metrics,
-                    cleanup: res.cleanup,
-                    prior_failures: failures,
-                })));
-            }
-            Err(VecError::SourceUnusable { reason, .. }) => {
-                failures.push(SampleAttemptFailure {
-                    source_id: cand.source_id.clone(),
-                    rank,
-                    stage: FailureStage::SourceUnusable,
-                    reason,
-                });
-            }
-            Err(VecError::VectorizationFailed { reason, .. }) => {
-                failures.push(SampleAttemptFailure {
-                    source_id: cand.source_id.clone(),
-                    rank,
-                    stage: FailureStage::Vectorization,
-                    reason,
-                });
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    Ok(SampleExtractionOutcome::FallbackToMissing {
-        codepoint,
-        failures,
+        )
+        .map(|(res, _decision)| res)
     })
 }
