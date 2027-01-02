@@ -6,7 +6,7 @@ use llmfont_pathops::{cleanup_outline_with_report, CleanupConfig, CleanupReport,
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{
-    decode_fvf_tokens, encode_glyph, encode_outline, CodecConfig, Stage1Telemetry,
+    decode_fvf_tokens, encode_glyph, encode_outline, CodecConfig, EncodedOutline, Stage1Telemetry,
 };
 use crate::compress::{compress_outline_for_vae, CompressionConfig, CompressionOutcome};
 use crate::error::{GenError, GenResult};
@@ -445,28 +445,62 @@ impl FlowVecFontRefXl {
     fn fit_or_error(
         &self,
         outline: &RawOutline,
-        encoded: crate::codec::EncodedOutline,
+        encoded: EncodedOutline,
         role: &'static str,
         comp_cfg: &CompressionConfig,
         compressed_any: &mut bool,
-    ) -> GenResult<crate::codec::EncodedOutline> {
-        if !encoded.overflowed {
-            return Ok(encoded);
+    ) -> GenResult<EncodedOutline> {
+        let (final_enc, did_compress) =
+            fit_encoded_outline_to_codec(outline, encoded, &self.codec_config, comp_cfg, role)?;
+        if did_compress {
+            *compressed_any = true;
         }
-        match compress_outline_for_vae(outline, &self.codec_config, comp_cfg)? {
-            CompressionOutcome::Compressed {
-                outline: comp_out, ..
-            } => {
-                *compressed_any = true;
-                encode_outline(&comp_out, &self.codec_config)
-            }
-            CompressionOutcome::NeedsExtendedVaeOrFallback { raw_tokens, .. } => {
-                Err(GenError::SequenceOverflow {
+        Ok(final_enc)
+    }
+}
+
+/// Shared pure-Rust token-budget fitting rule used identically by `FlowVecFontRefXl` encoding
+/// and `ConditioningSession` pre-screening (zero MLX weight loading).
+pub(crate) fn fit_outline_to_codec(
+    outline: &RawOutline,
+    codec_cfg: &CodecConfig,
+    comp_cfg: &CompressionConfig,
+    role: &'static str,
+) -> GenResult<(EncodedOutline, bool)> {
+    let encoded = encode_outline(outline, codec_cfg)?;
+    fit_encoded_outline_to_codec(outline, encoded, codec_cfg, comp_cfg, role)
+}
+
+fn fit_encoded_outline_to_codec(
+    outline: &RawOutline,
+    encoded: EncodedOutline,
+    codec_cfg: &CodecConfig,
+    comp_cfg: &CompressionConfig,
+    role: &'static str,
+) -> GenResult<(EncodedOutline, bool)> {
+    if !encoded.overflowed {
+        return Ok((encoded, false));
+    }
+    match compress_outline_for_vae(outline, codec_cfg, comp_cfg)? {
+        CompressionOutcome::Compressed {
+            outline: comp_out, ..
+        } => {
+            let reencoded = encode_outline(&comp_out, codec_cfg)?;
+            if reencoded.overflowed || reencoded.raw_token_len > codec_cfg.max_len {
+                return Err(GenError::SequenceOverflow {
                     role,
-                    raw_len: raw_tokens,
-                    max_len: self.codec_config.max_len,
-                })
+                    raw_len: reencoded.raw_token_len,
+                    max_len: codec_cfg.max_len,
+                });
             }
+            Ok((reencoded, true))
+        }
+        CompressionOutcome::NeedsExtendedVaeOrFallback { raw_tokens, .. } => {
+            Err(GenError::SequenceOverflow {
+                role,
+                raw_len: raw_tokens,
+                max_len: codec_cfg.max_len,
+            })
         }
     }
 }

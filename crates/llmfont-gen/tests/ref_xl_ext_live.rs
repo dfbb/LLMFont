@@ -237,6 +237,7 @@ fn vae_512_frozen_flow_promotion_gate_runs_live_on_m5_max() {
         glyph: rect_glyph(style_chars[i], 200.0, 100.0, 800.0, 700.0),
         score: 1.0 - 0.1 * i as f64,
         rank: i,
+        artifact_hash: None,
     });
     let target_outline = rect_glyph('口', 180.0, 120.0, 820.0, 720.0).to_raw_outline();
     let content_refs = ContentReferenceSet {

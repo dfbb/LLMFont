@@ -221,6 +221,7 @@ fn flowvecfont_ref_xl_samples_valid_canonical_glyph_deterministically() {
             glyph: canonical_from_raw(&raw, ch),
             score: 1.0 - (i as f64) * 0.1,
             rank: i,
+            artifact_hash: None,
         }
     });
     let target_outline = synthetic_clean_glyph('回');

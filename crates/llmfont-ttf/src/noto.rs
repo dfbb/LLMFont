@@ -3,9 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use llmfont_core::{
-    rasterize_outline, BBox, CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point,
-    RasterOptions, RawOutline, ReadOnlyFont, TargetCharset, CANONICAL_ASCENDER,
-    CANONICAL_DESCENDER, CANONICAL_UPEM,
+    BBox, CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point, RawOutline,
+    ReadOnlyFont, TargetCharset, CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM,
 };
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,6 @@ const PROPORTIONAL_SCALE_MIN: f64 = 0.88;
 const PROPORTIONAL_SCALE_MAX: f64 = 1.02;
 const FULLWIDTH_SCALE_MIN: f64 = 0.85;
 const FULLWIDTH_SCALE_MAX: f64 = 1.00;
-const REF_RASTER_SIZE: u32 = 64;
 const MAX_HEIGHT_SAMPLES: usize = 24;
 const DEFAULT_MEDIAN_HAN_HEIGHT: f64 = 750.0;
 const DEFAULT_FULLWIDTH_REF_HEIGHT: f64 = 800.0;
@@ -115,7 +113,6 @@ impl NotoFontSlot {
 /// Target font style metrics used to match Noto Fallback Symbol optical size and baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TargetStyleMetrics {
-    pub stroke_density: f64,
     pub baseline_y: f64,
     pub target_upem: f64,
     #[serde(default = "default_median_han_height")]
@@ -125,23 +122,18 @@ pub struct TargetStyleMetrics {
 impl TargetStyleMetrics {
     pub const fn default_1000_upm() -> Self {
         Self {
-            stroke_density: 0.25,
             baseline_y: 0.0,
             target_upem: CANONICAL_UPEM,
             median_han_height: DEFAULT_MEDIAN_HAN_HEIGHT,
         }
     }
 
-    /// Estimate target calligraphy stroke density and median visual em-height
-    /// deterministically from representative Han glyphs.
+    /// Estimate median visual em-height deterministically from representative Han glyph bboxes.
     pub fn from_han_glyphs(glyphs: &[CanonicalGlyph]) -> TtfResult<Self> {
-        let opts = RasterOptions::new(REF_RASTER_SIZE, REF_RASTER_SIZE);
-        let total_px = f64::from(REF_RASTER_SIZE * REF_RASTER_SIZE);
-        let mut densities = Vec::new();
+        let mut has_non_empty = false;
         let mut heights = Vec::new();
         for g in glyphs.iter().filter(|g| !g.contours().is_empty()) {
-            let bm = rasterize_outline(&g.to_raw_outline(), &opts)?;
-            densities.push(bm.ink_count(128) as f64 / total_px);
+            has_non_empty = true;
             if let Some(bb) = g.bbox() {
                 let h = bb.height();
                 if h.is_finite() && h > 0.0 {
@@ -149,19 +141,17 @@ impl TargetStyleMetrics {
                 }
             }
         }
-        if densities.is_empty() {
+        if !has_non_empty {
             return Err(TtfError::InvalidFallbackStyle(
                 "cannot derive target style metrics from zero non-empty Han glyphs".into(),
             ));
         }
-        let stroke_density = median(&mut densities).clamp(0.02, 0.90);
         let median_han_height = if heights.is_empty() {
             DEFAULT_MEDIAN_HAN_HEIGHT
         } else {
             median(&mut heights).clamp(1.0, CANONICAL_UPEM)
         };
         Ok(Self {
-            stroke_density,
             baseline_y: 0.0,
             target_upem: CANONICAL_UPEM,
             median_han_height,
@@ -169,9 +159,7 @@ impl TargetStyleMetrics {
     }
 
     fn validate(&self) -> TtfResult<()> {
-        if !self.stroke_density.is_finite()
-            || !(0.0..=1.0).contains(&self.stroke_density)
-            || !self.baseline_y.is_finite()
+        if !self.baseline_y.is_finite()
             || !self.target_upem.is_finite()
             || self.target_upem <= 0.0
             || !self.median_han_height.is_finite()
@@ -301,6 +289,21 @@ impl NotoBundle {
 
     pub fn pairing(&self) -> StylePairing {
         self.pairing
+    }
+
+    /// Borrow the loaded font handle for `slot`, if present in this bundle.
+    pub fn font(&self, slot: NotoFontSlot) -> Option<&ReadOnlyFont> {
+        self.fonts.get(&slot)
+    }
+
+    /// Borrow the loaded Noto Serif SC face (`NotoFontSlot::SerifSc`), if present.
+    pub fn serif_sc(&self) -> Option<&ReadOnlyFont> {
+        self.font(NotoFontSlot::SerifSc)
+    }
+
+    /// Borrow the loaded Noto Sans SC face (`NotoFontSlot::SansSc`), if present.
+    pub fn sans_sc(&self) -> Option<&ReadOnlyFont> {
+        self.font(NotoFontSlot::SansSc)
     }
 
     /// Pre-flight check ensuring 100% `cmap` coverage of all Fallback Symbols in `charset`.

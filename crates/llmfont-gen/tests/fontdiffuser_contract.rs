@@ -53,6 +53,79 @@ fn real_fontdiffuser_pth_checkpoints_match_all_880_expected_tensors() {
 }
 
 #[test]
+fn fontdiffuser_accepts_cached_safetensors_dir_part_paths_and_single_file() {
+    use llmfont_gen::fontdiffuser::{
+        validate_fontdiffuser_checkpoints, validate_fontdiffuser_part_paths, FontDiffuser,
+    };
+    use llmfont_gen::{FontDiffuserSynthesizer, MissingGlyphSynthesizer};
+    use llmfont_mlx::{write_safetensors_atomic, DType, SafetensorsTensorWrite};
+
+    let dir = std::env::temp_dir().join(format!("llmfont_fd_st_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let write_dummy = |path: &Path, count: usize, layout_nhwc: bool| {
+        let names: Vec<String> = (0..count).map(|i| format!("t{i}")).collect();
+        let bytes = [0u8; 4];
+        let shape = [1usize];
+        let tensors: Vec<SafetensorsTensorWrite<'_>> = names
+            .iter()
+            .map(|name| SafetensorsTensorWrite {
+                name: name.as_str(),
+                dtype: DType::Float32,
+                shape: &shape,
+                bytes: &bytes,
+            })
+            .collect();
+        let mut meta = std::collections::BTreeMap::new();
+        if layout_nhwc {
+            meta.insert("layout".to_string(), "nhwc".to_string());
+        }
+        write_safetensors_atomic(path, &tensors, &meta).expect("write dummy safetensors");
+    };
+
+    // Case 1: directory with {part}.safetensors instead of .pth.
+    write_dummy(&dir.join("content_encoder.safetensors"), 36, false);
+    write_dummy(&dir.join("style_encoder.safetensors"), 62, false);
+    write_dummy(&dir.join("unet.safetensors"), 782, false);
+    let report = validate_fontdiffuser_checkpoints(&dir).expect("validate safetensors dir");
+    assert_eq!(report.total_tensors(), 880);
+
+    // Case 2: hash-named cached .safetensors files produced by `llmfont prepare`.
+    let ce_hash = dir.join("aaa111.safetensors");
+    let se_hash = dir.join("bbb222.safetensors");
+    let unet_hash = dir.join("ccc333.safetensors");
+    write_dummy(&ce_hash, 36, false);
+    write_dummy(&se_hash, 62, false);
+    write_dummy(&unet_hash, 782, false);
+    let part_report = validate_fontdiffuser_part_paths(&ce_hash, &se_hash, &unet_hash)
+        .expect("validate hash-named cached parts");
+    assert_eq!(part_report.total_tensors(), 880);
+
+    // On Linux, loading reaches MLX Array construction (UnsupportedPlatform), NOT missing-.pth failure.
+    let err_dir = FontDiffuser::from_checkpoint_dir(&dir).err().expect("err on linux/dummy");
+    let err_parts = FontDiffuserSynthesizer::load_parts(&ce_hash, &se_hash, &unet_hash)
+        .err()
+        .expect("err on linux/dummy");
+    let single = dir.join("combined.safetensors");
+    write_dummy(&single, 1, true);
+    let err_single = FontDiffuserSynthesizer::load(&single)
+        .err()
+        .expect("err on linux/dummy");
+    for err in [err_dir, err_parts, err_single] {
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(".pth") && !msg.contains("No such file"),
+            "expected safetensors to open cleanly via OpenedTensorSource, got: {msg}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    // Verify codec_max_len on FontDiffuserSynthesizer is None (no sequence token limit).
+    let _ = <FontDiffuserSynthesizer as MissingGlyphSynthesizer>::codec_max_len;
+}
+
+#[test]
 fn raster96_bridge_produces_valid_canonical_glyph_with_noncommercial_provenance() {
     // 96x96 dark square with inner white hole (simulating FontDiffuser output '口').
     let mut pixels = vec![255u8; 96 * 96]; // white background

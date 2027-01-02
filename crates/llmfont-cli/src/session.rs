@@ -4,17 +4,21 @@ use std::path::{Path, PathBuf};
 use llmfont_core::{CanonicalGlyph, TargetCharset};
 use llmfont_gen::PROMOTION_STATUS_KEY;
 use llmfont_gen::PROMOTION_PROMOTED;
+use llmfont_kage::{extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex, StructuralSkeleton};
 use llmfont_mlx::SafetensorsAsset;
-use llmfont_qa::{AstraPurpose, QualityGateOutcome, QualityGateResolution};
+use llmfont_qa::{
+    audit_sample_glyph_warning_only, AstraPurpose, QualityGateConfig, QualityGateOutcome,
+    QualityGateResolution, StyleStats,
+};
 use llmfont_vec::SampleExtractionOutcome;
 
 use crate::assets::EXTENDED_VAE_ASSET_PREFIX;
 use crate::cache::ContentAddressedCache;
 use crate::error::{CliError, CliResult};
 use crate::store::{
-    AssetRecord, AstraAuditRecord, AstraAuditStatus, AstraBudgetSnapshot, GlyphCheckpoint,
-    GlyphPath, GlyphStage, RecoveryStats, SampleOutcomeCommit, StatusSnapshot, WorkspaceConfig,
-    WorkspaceOverrides, WorkspaceStore,
+    AssetRecord, AstraAuditRecord, AstraAuditStatus, AstraBudgetSnapshot, FailedSampleCommit,
+    GlyphCheckpoint, GlyphPath, GlyphStage, RecoveryStats, SampleOutcomeCommit, StatusSnapshot,
+    WorkspaceConfig, WorkspaceOverrides, WorkspaceStore,
 };
 
 /// Result of checking whether a Sample Glyph can be reused from cache or needs extraction.
@@ -23,6 +27,17 @@ pub enum SamplePrepAction {
     ReuseAccepted(CanonicalGlyph),
     ReuseFallbackToMissing,
     NeedsExtraction,
+}
+
+/// Consolidated output of atomic Stage 1 finalization (`commit_stage1_atomic` + `StyleStats`
+/// + `audit_sample_glyph_warning_only` + merged warnings).
+#[derive(Debug, Clone)]
+pub struct Stage1FinalizeReport {
+    pub committed: Vec<(char, Option<CanonicalGlyph>)>,
+    pub confirmed_sample_glyphs: BTreeMap<char, CanonicalGlyph>,
+    pub style_stats: StyleStats,
+    pub sample_warnings: Vec<(char, Vec<String>)>,
+    pub artifact_hashes: BTreeMap<char, String>,
 }
 
 /// Deep transactional workspace facade unifying `WorkspaceLock`, SQLite checkpoints,
@@ -198,22 +213,120 @@ impl WorkspaceSession {
         self.store.load_all_sample_warnings()
     }
 
-    pub fn persist_sample_warnings_batch(
+    /// Atomically finalize Stage 1: compute workspace-wide [`StyleStats`] once across all
+    /// confirmed **Sample Glyphs** (reused + newly accepted), run
+    /// [`audit_sample_glyph_warning_only`] on newly accepted glyphs, merge prior extraction
+    /// failures and external manifest warnings (e.g. `DuplicatePrimary`) without overwriting,
+    /// and commit failed groups, extracted outcomes, and warnings in ONE SQLite `IMMEDIATE`
+    /// transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_stage1_samples(
         &mut self,
-        items: &[(char, Vec<String>)],
-    ) -> CliResult<()> {
-        self.store.persist_sample_warnings_batch(items)
+        charset: &TargetCharset,
+        existing_confirmed: &BTreeMap<char, CanonicalGlyph>,
+        failed_groups: &[FailedSampleCommit],
+        outcomes: &[SampleOutcomeCommit],
+        extra_warnings_by_char: &BTreeMap<char, Vec<String>>,
+        gw_index: &GlyphWikiIndex,
+        glyph_standard: GlyphStandard,
+        limits: ExpansionLimits,
+        qa_cfg: &QualityGateConfig,
+    ) -> CliResult<Stage1FinalizeReport> {
+        let mut confirmed_sample_glyphs = existing_confirmed.clone();
+        for item in outcomes {
+            match &item.outcome {
+                SampleExtractionOutcome::Accepted(sample) => {
+                    confirmed_sample_glyphs.insert(item.ch, sample.glyph.clone());
+                }
+                SampleExtractionOutcome::FallbackToMissing { .. } => {
+                    confirmed_sample_glyphs.remove(&item.ch);
+                }
+            }
+        }
+        for failed in failed_groups {
+            confirmed_sample_glyphs.remove(&failed.ch);
+        }
+
+        let mut style_skeletons: BTreeMap<char, StructuralSkeleton> = BTreeMap::new();
+        for (&ch, glyph) in &confirmed_sample_glyphs {
+            if let Ok(skel) = extract_skeleton(gw_index, glyph.codepoint(), glyph_standard, limits)
+            {
+                style_skeletons.insert(ch, skel);
+            }
+        }
+        let style_stat_refs: Vec<(&CanonicalGlyph, Option<&StructuralSkeleton>)> =
+            confirmed_sample_glyphs
+                .iter()
+                .map(|(ch, g)| (g, style_skeletons.get(ch)))
+                .collect();
+        let style_stats = if style_stat_refs.is_empty() {
+            StyleStats::default()
+        } else {
+            StyleStats::from_samples(&style_stat_refs)
+        };
+
+        let mut outcome_chars = BTreeSet::new();
+        let mut finalized_outcomes = Vec::with_capacity(outcomes.len());
+        for item in outcomes {
+            outcome_chars.insert(item.ch);
+            let warnings = match &item.outcome {
+                SampleExtractionOutcome::Accepted(sample) => {
+                    let audit = audit_sample_glyph_warning_only(
+                        &sample.glyph,
+                        style_skeletons.get(&item.ch),
+                        &style_stats,
+                        qa_cfg,
+                    )?;
+                    let mut merged: Vec<String> =
+                        audit.warnings.iter().map(|w| w.message.clone()).collect();
+                    merged.extend(item.warnings.iter().cloned());
+                    if let Some(extra) = extra_warnings_by_char.get(&item.ch) {
+                        merged.extend(extra.iter().cloned());
+                    }
+                    merged
+                }
+                SampleExtractionOutcome::FallbackToMissing { .. } => Vec::new(),
+            };
+            finalized_outcomes.push(SampleOutcomeCommit {
+                ch: item.ch,
+                sample_key: item.sample_key.clone(),
+                outcome: item.outcome.clone(),
+                winning_score: item.winning_score,
+                warnings,
+            });
+        }
+
+        let reused_warning_updates: Vec<(char, Vec<String>)> = extra_warnings_by_char
+            .iter()
+            .filter(|(ch, msgs)| {
+                !msgs.is_empty()
+                    && !outcome_chars.contains(ch)
+                    && confirmed_sample_glyphs.contains_key(ch)
+            })
+            .map(|(ch, msgs)| (*ch, msgs.clone()))
+            .collect();
+
+        let committed = self.store.commit_stage1_atomic(
+            &self.cache,
+            charset,
+            failed_groups,
+            &finalized_outcomes,
+            &reused_warning_updates,
+        )?;
+        let sample_warnings = self.store.load_all_sample_warnings()?;
+        let artifact_hashes = self.store.load_sample_artifact_hashes()?;
+
+        Ok(Stage1FinalizeReport {
+            committed,
+            confirmed_sample_glyphs,
+            style_stats,
+            sample_warnings,
+            artifact_hashes,
+        })
     }
 
     pub fn has_valid_missing_cache(&self, ch: char, eff_key: &str) -> CliResult<bool> {
         self.store.has_valid_missing_cache(&self.cache, ch, eff_key)
-    }
-
-    pub fn commit_sample_outcomes_batch(
-        &mut self,
-        items: &[SampleOutcomeCommit],
-    ) -> CliResult<Vec<(char, Option<CanonicalGlyph>)>> {
-        self.store.commit_sample_outcomes_batch(&self.cache, items)
     }
 
     pub fn load_compilable_glyphs(&self) -> CliResult<(Vec<CanonicalGlyph>, usize)> {
@@ -271,49 +384,6 @@ impl WorkspaceSession {
         Ok(best.map(|(_, p)| p))
     }
 
-    /// Record a failed Sample Image preprocessing group as `FallbackToMissing`, handling
-    /// `Missing -> Sample` resets when new/changed failed inputs replace an older entry.
-    pub fn record_failed_sample_fallback(
-        &mut self,
-        ch: char,
-        charset: &TargetCharset,
-        input_hash: &str,
-        model_id: &str,
-        reason: &str,
-    ) -> CliResult<()> {
-        let existing = self.store.get_glyph(ch)?;
-        let needs_record = match &existing {
-            None => true,
-            Some(cp) => {
-                cp.input_hash.as_deref() != Some(input_hash) || cp.stage == GlyphStage::Pending
-            }
-        };
-        if needs_record {
-            if existing.is_none() {
-                self.store
-                    .init_glyph(ch, GlyphPath::Sample, charset, input_hash, model_id)?;
-            } else {
-                let _ = self.store.invalidate_glyph_and_dependents_with_path(
-                    ch,
-                    Some(GlyphPath::Sample),
-                    "sample image replaced",
-                )?;
-                self.store.update_input_hash(ch, input_hash)?;
-            }
-            self.store
-                .transition_glyph(ch, GlyphStage::SampleExtracted, None, None, None, None)?;
-            self.store.transition_glyph(
-                ch,
-                GlyphStage::FallbackToMissing,
-                None,
-                None,
-                None,
-                Some(reason),
-            )?;
-        }
-        Ok(())
-    }
-
     /// Check cache/checkpoint state for a Sample Glyph and prepare SQLite for extraction on miss.
     pub fn check_or_prepare_sample(
         &mut self,
@@ -365,49 +435,6 @@ impl WorkspaceSession {
             self.store.update_input_hash(ch, input_hash)?;
         }
         Ok(SamplePrepAction::NeedsExtraction)
-    }
-
-    /// Commit a Stage 1 `SampleExtractionOutcome` into cache and SQLite checkpoint state.
-    /// Returns `Some(glyph)` when accepted as a Sample Glyph, or `None` when routed to Missing.
-    pub fn commit_sample_outcome(
-        &mut self,
-        ch: char,
-        sample_key: &str,
-        outcome: &SampleExtractionOutcome,
-        winning_score: Option<f64>,
-        warnings: &[String],
-    ) -> CliResult<Option<CanonicalGlyph>> {
-        self.store
-            .transition_glyph(ch, GlyphStage::SampleExtracted, None, None, None, None)?;
-        match outcome {
-            SampleExtractionOutcome::Accepted(sample) => {
-                self.store.record_accepted_glyph(
-                    &self.cache,
-                    ch,
-                    &sample.glyph,
-                    sample_key,
-                    winning_score,
-                )?;
-                self.store.persist_sample_warnings(ch, warnings)?;
-                Ok(Some(sample.glyph.clone()))
-            }
-            SampleExtractionOutcome::FallbackToMissing { failures, .. } => {
-                let reason = failures
-                    .iter()
-                    .map(|f| format!("{}: {}", f.source_id, f.reason))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                self.store.transition_glyph(
-                    ch,
-                    GlyphStage::FallbackToMissing,
-                    Some(sample_key),
-                    None,
-                    None,
-                    Some(&reason),
-                )?;
-                Ok(None)
-            }
-        }
     }
 
     /// Check cache/checkpoint state for a Missing Glyph and prepare dependencies on miss.

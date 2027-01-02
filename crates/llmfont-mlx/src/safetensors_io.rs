@@ -996,7 +996,85 @@ pub(crate) fn compute_asset_hash_with_limits(
     }
 }
 
+/// Outcome returned by [`verify_safetensors_asset_fast`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSafetensorsAsset {
+    pub metadata: VerifiedSafetensorsMetadata,
+    pub fingerprint: AssetFingerprint,
+    /// Verified full content SHA-256 when full hashing ran or when `expected_sha256` was echoed
+    /// on an O(1) fingerprint hit; `None` when the fast path hit with `expected_sha256 == None`.
+    pub sha256: Option<String>,
+    pub fast_path_hit: bool,
+}
+
+/// Preflight verifier for single-file or sharded `.safetensors` assets.
+///
+/// - When `expected_fingerprint` matches the on-disk [`AssetFingerprint`] (and any supplied
+///   `expected_sha256` is valid lowercase hex), validates via O(1)
+///   [`SafetensorsAsset::verify_metadata_only`] without hashing multi-GB payloads.
+/// - Otherwise runs [`SafetensorsAsset::verify_metadata_only`] plus full streaming
+///   [`compute_asset_hash`], rejecting the asset if `expected_sha256` does not match.
+pub fn verify_safetensors_asset_fast(
+    path: impl AsRef<Path>,
+    expected_sha256: Option<&str>,
+    expected_fingerprint: Option<&AssetFingerprint>,
+) -> MlxResult<VerifiedSafetensorsAsset> {
+    verify_safetensors_asset_fast_with_limits(
+        path.as_ref(),
+        expected_sha256,
+        expected_fingerprint,
+        &CheckpointLimits::default(),
+    )
+}
+
+pub(crate) fn verify_safetensors_asset_fast_with_limits(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    expected_fingerprint: Option<&AssetFingerprint>,
+    limits: &CheckpointLimits,
+) -> MlxResult<VerifiedSafetensorsAsset> {
+    if let Some(expected) = expected_sha256 {
+        if !is_valid_sha256_hex(expected) {
+            return Err(MlxError::Safetensors(format!(
+                "expected SHA-256 is malformed for {}",
+                path.display()
+            )));
+        }
+    }
+
+    let fingerprint = compute_asset_fingerprint_with_limits(path, limits)?;
+    let metadata = SafetensorsAsset::verify_metadata_only_with_limits(path, limits)?;
+    if expected_fingerprint.is_some_and(|exp| exp == &fingerprint) {
+        return Ok(VerifiedSafetensorsAsset {
+            metadata,
+            fingerprint,
+            sha256: expected_sha256.map(str::to_owned),
+            fast_path_hit: true,
+        });
+    }
+
+    let actual_sha256 = compute_asset_hash_with_limits(path, limits)?;
+    if let Some(expected) = expected_sha256 {
+        if actual_sha256 != expected {
+            return Err(MlxError::Safetensors(format!(
+                "safetensors asset SHA-256 mismatch for {} (expected {expected}, got {actual_sha256})",
+                path.display()
+            )));
+        }
+    }
+    Ok(VerifiedSafetensorsAsset {
+        metadata,
+        fingerprint,
+        sha256: Some(actual_sha256),
+        fast_path_hit: false,
+    })
+}
+
 const CACHE_MANIFEST_SCHEMA_VERSION: u32 = 2;
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheManifest {
@@ -1006,6 +1084,33 @@ struct CacheManifest {
     cache_sha256: String,
     byte_len: u64,
     tensor_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_fingerprint: Option<AssetFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_seal: Option<String>,
+}
+
+fn compute_manifest_seal(manifest: &CacheManifest) -> MlxResult<String> {
+    let fp_json = serde_json::to_vec(&manifest.cached_fingerprint)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"llmfont-cache-manifest-v2\n");
+    hasher.update(manifest.schema_version.to_le_bytes());
+    hasher.update(manifest.source_hash.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(manifest.cache_sha256.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(manifest.byte_len.to_le_bytes());
+    hasher.update((manifest.tensor_count as u64).to_le_bytes());
+    hasher.update(fp_json);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn write_cache_manifest(meta_path: &Path, manifest: &mut CacheManifest) -> MlxResult<()> {
+    manifest.manifest_seal = Some(compute_manifest_seal(manifest)?);
+    let meta_tmp = temp_sibling_path(meta_path);
+    fs::write(&meta_tmp, serde_json::to_vec(manifest)?)?;
+    fs::rename(&meta_tmp, meta_path)?;
+    Ok(())
 }
 
 /// Outcome returned by [`SafetensorsCache::ensure_checkpoint_cached`].
@@ -1017,7 +1122,8 @@ pub struct CacheResult {
     pub tensor_count: usize,
 }
 
-/// Verified on-disk metadata returned by [`SafetensorsCache::verify_cached`].
+/// Verified on-disk metadata returned by [`SafetensorsCache::verify_cached`] and
+/// [`SafetensorsCache::verify_cached_fast`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedSafetensorsStatus {
     pub path: PathBuf,
@@ -1025,6 +1131,9 @@ pub struct CachedSafetensorsStatus {
     pub cache_sha256: String,
     pub byte_len: u64,
     pub tensor_count: usize,
+    /// `true` when verified via the O(1) `AssetFingerprint` + metadata fast path;
+    /// `false` when full streaming SHA-256 verification ran.
+    pub fast_path_hit: bool,
 }
 
 /// Content-hashed atomic local `.safetensors` cache for converted `.ckpt` / `.pth` checkpoints.
@@ -1047,9 +1156,10 @@ impl SafetensorsCache {
         self
     }
 
-    /// Verifies both `{cache_key}.safetensors` and `{cache_key}.meta.json` (`schema_version`,
-    /// `source_hash`, `byte_len`, `cache_sha256`, and safetensors header/`tensor_count`).
-    pub fn verify_cached(&self, cache_key: &str) -> MlxResult<CachedSafetensorsStatus> {
+    fn load_and_validate_manifest(
+        &self,
+        cache_key: &str,
+    ) -> MlxResult<(PathBuf, PathBuf, CacheManifest)> {
         validate_shard_filename(cache_key)?;
         let data_path = self.cache_dir.join(format!("{cache_key}.safetensors"));
         let meta_path = self.cache_dir.join(format!("{cache_key}.meta.json"));
@@ -1084,6 +1194,18 @@ impl SafetensorsCache {
                 manifest.source_hash
             )));
         }
+        if !is_valid_sha256_hex(&manifest.cache_sha256) {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors cache_sha256 is malformed for {cache_key}"
+            )));
+        }
+        Ok((data_path, meta_path, manifest))
+    }
+
+    /// Verifies both `{cache_key}.safetensors` and `{cache_key}.meta.json` using full streaming
+    /// SHA-256 plus safetensors header/`tensor_count` checks.
+    pub fn verify_cached(&self, cache_key: &str) -> MlxResult<CachedSafetensorsStatus> {
+        let (data_path, _, manifest) = self.load_and_validate_manifest(cache_key)?;
         let (byte_len, actual_sha) = sha256_file_streaming(&data_path)?;
         if byte_len != manifest.byte_len {
             return Err(MlxError::Safetensors(format!(
@@ -1111,6 +1233,83 @@ impl SafetensorsCache {
             cache_sha256: manifest.cache_sha256,
             byte_len,
             tensor_count: manifest.tensor_count,
+            fast_path_hit: false,
+        })
+    }
+
+    /// Verifies `{cache_key}.meta.json` (`schema_version`, `source_hash`, `cache_sha256` format,
+    /// `byte_len`, `tensor_count`) and takes the O(1) `AssetFingerprint` +
+    /// [`SafetensorsAsset::verify_metadata_only`] fast path when the sealed fingerprint matches
+    /// the on-disk `.safetensors` file.
+    ///
+    /// Legacy schema v2 manifests without a fingerprint, unsealed/altered manifests, or stale
+    /// fingerprints automatically fall back to full streaming SHA-256 + metadata verification and
+    /// atomically refresh the recorded fingerprint on success.
+    pub fn verify_cached_fast(&self, cache_key: &str) -> MlxResult<CachedSafetensorsStatus> {
+        let (data_path, meta_path, mut manifest) = self.load_and_validate_manifest(cache_key)?;
+        let file_len = fs::metadata(&data_path)?.len();
+        if file_len != manifest.byte_len {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors byte length mismatch (expected {}, got {file_len})",
+                manifest.byte_len
+            )));
+        }
+
+        let seal_ok = manifest.manifest_seal.as_deref().is_some_and(|seal| {
+            compute_manifest_seal(&manifest).is_ok_and(|expected| seal == expected)
+        });
+        let disk_fp = compute_asset_fingerprint_with_limits(&data_path, &self.limits).ok();
+        if seal_ok
+            && manifest.cached_fingerprint.is_some()
+            && disk_fp.as_ref() == manifest.cached_fingerprint.as_ref()
+        {
+            let verified = SafetensorsAsset::verify_metadata_only_with_limits(&data_path, &self.limits)?;
+            if verified.tensor_count != manifest.tensor_count {
+                return Err(MlxError::Safetensors(format!(
+                    "cached safetensors tensor_count mismatch (expected {}, got {})",
+                    manifest.tensor_count, verified.tensor_count
+                )));
+            }
+            return Ok(CachedSafetensorsStatus {
+                path: data_path,
+                cache_key: cache_key.to_string(),
+                cache_sha256: manifest.cache_sha256,
+                byte_len: file_len,
+                tensor_count: manifest.tensor_count,
+                fast_path_hit: true,
+            });
+        }
+
+        let (byte_len, actual_sha) = sha256_file_streaming(&data_path)?;
+        if byte_len != manifest.byte_len {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors byte length mismatch (expected {}, got {byte_len})",
+                manifest.byte_len
+            )));
+        }
+        if actual_sha != manifest.cache_sha256 {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors SHA-256 mismatch (expected {}, got {actual_sha})",
+                manifest.cache_sha256
+            )));
+        }
+        let verified = SafetensorsAsset::verify_metadata_only_with_limits(&data_path, &self.limits)?;
+        if verified.tensor_count != manifest.tensor_count {
+            return Err(MlxError::Safetensors(format!(
+                "cached safetensors tensor_count mismatch (expected {}, got {})",
+                manifest.tensor_count, verified.tensor_count
+            )));
+        }
+
+        manifest.cached_fingerprint = Some(compute_asset_fingerprint_with_limits(&data_path, &self.limits)?);
+        write_cache_manifest(&meta_path, &mut manifest)?;
+        Ok(CachedSafetensorsStatus {
+            path: data_path,
+            cache_key: cache_key.to_string(),
+            cache_sha256: manifest.cache_sha256,
+            byte_len,
+            tensor_count: manifest.tensor_count,
+            fast_path_hit: false,
         })
     }
 
@@ -1121,7 +1320,7 @@ impl SafetensorsCache {
         let data_path = self.cache_dir.join(format!("{cache_key}.safetensors"));
         let meta_path = self.cache_dir.join(format!("{cache_key}.meta.json"));
 
-        if let Ok(status) = self.verify_cached(&cache_key) {
+        if let Ok(status) = self.verify_cached_fast(&cache_key) {
             return Ok(CacheResult {
                 path: status.path,
                 cache_key: status.cache_key,
@@ -1138,16 +1337,17 @@ impl SafetensorsCache {
         let tensor_count = arch.tensor_names().len();
         arch.convert_to_safetensors(&data_path)?;
         let (byte_len, cache_sha256) = sha256_file_streaming(&data_path)?;
-        let manifest = CacheManifest {
+        let cached_fingerprint = Some(compute_asset_fingerprint_with_limits(&data_path, &self.limits)?);
+        let mut manifest = CacheManifest {
             schema_version: CACHE_MANIFEST_SCHEMA_VERSION,
             source_hash: cache_key.clone(),
             cache_sha256,
             byte_len,
             tensor_count,
+            cached_fingerprint,
+            manifest_seal: None,
         };
-        let meta_tmp = temp_sibling_path(&meta_path);
-        fs::write(&meta_tmp, serde_json::to_vec(&manifest)?)?;
-        fs::rename(&meta_tmp, &meta_path)?;
+        write_cache_manifest(&meta_path, &mut manifest)?;
 
         Ok(CacheResult {
             path: data_path,

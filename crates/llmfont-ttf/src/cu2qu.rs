@@ -7,10 +7,10 @@ use llmfont_pathops::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{TtfError, TtfResult};
-use crate::verify::{
-    contour_set_max_error, is_sub_pixel_slit, is_thin_outer_sliver, significant_contours,
-    verify_counter_and_outer_retention, verify_winding_and_intersections, READBACK_CU2QU_SLACK,
+pub use crate::quantized_outline::{
+    decode_quad_contour_to_cubic, QuadContour, QuadGlyph, QuadPoint,
 };
+use crate::quantized_outline::{QuantizedOutlinePolicy, READBACK_CU2QU_SLACK};
 
 const SQRT_3_OVER_36: f64 = 0.048_112_522_432_468_816;
 const MAX_SPLINE_SEGS: usize = 8;
@@ -32,33 +32,13 @@ impl Default for Cu2QuConfig {
     }
 }
 
-/// Integer-quantized TrueType `glyf` contour point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuadPoint {
-    pub x: i16,
-    pub y: i16,
-    pub on_curve: bool,
-}
-
-/// Closed TrueType quadratic contour (consecutive off-curve points imply an on-curve midpoint).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuadContour {
-    pub points: Vec<QuadPoint>,
-}
-
-/// Converted integer-quantized TrueType glyph outline and observed conversion error.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuadGlyph {
-    pub contours: Vec<QuadContour>,
-    pub max_error: f64,
-}
-
 /// Convert a `CanonicalGlyph` into TrueType integer-quantized quadratic contours.
 ///
 /// Sub-grid slivers (`|orig_area| < DEFAULT_MIN_CONTOUR_AREA`) that collapse during
 /// `i16` quantization are filtered when a non-empty primary outline remains. Any
 /// post-quantization micro self-intersections are resolved via bounded cleanup and
-/// local chord flattening so emitted outlines remain intersection-free.
+/// local chord flattening so emitted outlines remain intersection-free and proven
+/// against `QuantizedOutlinePolicy`.
 pub fn convert_glyph_to_quad(glyph: &CanonicalGlyph, max_error: f64) -> TtfResult<QuadGlyph> {
     validate_max_error(max_error)?;
     if glyph.contours().is_empty() {
@@ -69,7 +49,7 @@ pub fn convert_glyph_to_quad(glyph: &CanonicalGlyph, max_error: f64) -> TtfResul
     }
 
     let cp = glyph.codepoint();
-    let orig_sig = significant_contours(glyph.contours());
+    let orig_sig = QuantizedOutlinePolicy::significant_contours(glyph.contours());
     let (encode_src, compare_orig) = if orig_sig.is_empty() {
         (glyph.contours(), glyph.contours())
     } else {
@@ -108,8 +88,11 @@ pub fn convert_glyph_to_quad(glyph: &CanonicalGlyph, max_error: f64) -> TtfResul
     };
 
     let hits = try_find_self_intersections(&decoded)?;
-    let initial_topology_ok = verify_counter_and_outer_retention(compare_orig, &decoded, cp).is_ok()
-        && verify_winding_and_intersections(&decoded, cp).is_ok();
+    let initial_topology_ok =
+        QuantizedOutlinePolicy::verify_counter_and_outer_retention(compare_orig, &decoded, cp)
+            .is_ok()
+            && QuantizedOutlinePolicy::verify_winding_and_intersections(&decoded, cp).is_ok();
+    let contour_dropped = contours.len() != encode_src.len();
     if !hits.is_empty() || !initial_topology_ok {
         let (repaired_q, repaired_d, repaired_err) = repair_quantized_intersections(
             encode_src,
@@ -124,19 +107,40 @@ pub fn convert_glyph_to_quad(glyph: &CanonicalGlyph, max_error: f64) -> TtfResul
         contours = repaired_q;
         decoded = repaired_d;
         worst = repaired_err;
-    } else if contours.len() != encode_src.len() {
-        let verified_err = contour_set_max_error(compare_orig, &decoded, readback_bound);
+    } else if contour_dropped || worst > readback_bound {
+        let verified_err =
+            QuantizedOutlinePolicy::contour_set_max_error(compare_orig, &decoded, readback_bound);
         if verified_err > readback_bound {
-            return Err(TtfError::Cu2Qu(format!(
-                "dropping collapsed contour exceeded error bound ({verified_err:.3} > {readback_bound:.3}) for U+{:04X}",
-                cp as u32
-            )));
+            if contour_dropped {
+                return Err(TtfError::Cu2Qu(format!(
+                    "dropping collapsed contour exceeded error bound ({verified_err:.3} > {readback_bound:.3}) for U+{:04X}",
+                    cp as u32
+                )));
+            }
+            let (repaired_q, repaired_d, repaired_err) = repair_quantized_intersections(
+                encode_src,
+                compare_orig,
+                contours,
+                decoded,
+                hits,
+                max_error,
+                readback_bound,
+                cp,
+            )?;
+            contours = repaired_q;
+            decoded = repaired_d;
+            worst = repaired_err;
+        } else {
+            worst = if contour_dropped {
+                worst.max(verified_err)
+            } else {
+                verified_err
+            };
         }
-        worst = worst.max(verified_err);
     }
 
-    verify_counter_and_outer_retention(compare_orig, &decoded, cp)?;
-    verify_winding_and_intersections(&decoded, cp)?;
+    QuantizedOutlinePolicy::verify_counter_and_outer_retention(compare_orig, &decoded, cp)?;
+    QuantizedOutlinePolicy::verify_winding_and_intersections(&decoded, cp)?;
 
     Ok(QuadGlyph {
         contours,
@@ -150,9 +154,10 @@ fn validate_candidate(
     codepoint: char,
     bound: f64,
 ) -> Option<f64> {
-    verify_counter_and_outer_retention(compare_orig, decoded, codepoint).ok()?;
-    verify_winding_and_intersections(decoded, codepoint).ok()?;
-    let err = contour_set_max_error(compare_orig, decoded, bound);
+    QuantizedOutlinePolicy::verify_counter_and_outer_retention(compare_orig, decoded, codepoint)
+        .ok()?;
+    QuantizedOutlinePolicy::verify_winding_and_intersections(decoded, codepoint).ok()?;
+    let err = QuantizedOutlinePolicy::contour_set_max_error(compare_orig, decoded, bound);
     (err <= bound).then_some(err)
 }
 
@@ -181,7 +186,8 @@ fn encode_glyph_contours(
         // CW outer slivers/needles (rotation-invariant 2*|area|/perim < 1.0 UPM) may be skipped,
         // and caller must still pass Hausdorff error check.
         let is_exempt_artifact = drop_collapsed_thin_outer_slivers
-            && (is_sub_pixel_slit(contour) || is_thin_outer_sliver(contour));
+            && (QuantizedOutlinePolicy::is_sub_pixel_slit(contour)
+                || QuantizedOutlinePolicy::is_thin_outer_sliver(contour));
         if q_contour.points.len() < 2 {
             if orig_area < DEFAULT_MIN_CONTOUR_AREA || is_exempt_artifact {
                 skipped_slivers += 1;
@@ -291,12 +297,12 @@ fn repair_quantized_intersections(
             bound,
         ) {
             NudgeOutcome::Solved(solved) => return Ok(solved),
-            NudgeOutcome::Partial(mut q, mut d, mut h) => {
+            NudgeOutcome::Partial(mut d, mut h) => {
                 // Pass 1b: if a long Bézier crosses mid-span with no nearby vertex (e.g. U+7238),
                 // locally De Casteljau-split the colliding segment near the hit and re-nudge.
                 for _ in 0..2 {
                     let Some((split_q, split_d, split_h)) =
-                        split_colliding_quad_near_hits(&q, &d, &h, codepoint)
+                        split_colliding_quad_near_hits(&d, &h, codepoint)
                     else {
                         break;
                     };
@@ -317,9 +323,8 @@ fn repair_quantized_intersections(
                         bound,
                     ) {
                         NudgeOutcome::Solved(solved) => return Ok(solved),
-                        NudgeOutcome::Partial(nq, nd, nh) => {
+                        NudgeOutcome::Partial(nd, nh) => {
                             if nh.len() < h.len() {
-                                q = nq;
                                 d = nd;
                                 h = nh;
                             } else {
@@ -460,11 +465,7 @@ struct NudgeStep {
 
 enum NudgeOutcome {
     Solved((Vec<QuadContour>, Vec<CubicContour>, f64)),
-    Partial(
-        Vec<QuadContour>,
-        Vec<CubicContour>,
-        Vec<llmfont_pathops::SelfIntersection>,
-    ),
+    Partial(Vec<CubicContour>, Vec<llmfont_pathops::SelfIntersection>),
 }
 
 fn try_nudge_colliding_points(
@@ -553,7 +554,11 @@ fn try_nudge_colliding_points(
                         continue;
                     }
                     if next_hits.len() < cur_hits.len() {
-                        let err = contour_set_max_error(compare_orig, &decoded, bound);
+                        let err = QuantizedOutlinePolicy::contour_set_max_error(
+                            compare_orig,
+                            &decoded,
+                            bound,
+                        );
                         if err <= bound {
                             let is_better = best_step.as_ref().is_none_or(|best| {
                                 next_hits.len() < best.hits_len
@@ -585,11 +590,10 @@ fn try_nudge_colliding_points(
         cur_hits = step.hits;
     }
 
-    NudgeOutcome::Partial(cur_quads, cur_decoded, cur_hits)
+    NudgeOutcome::Partial(cur_decoded, cur_hits)
 }
 
 fn split_colliding_quad_near_hits(
-    _quads: &[QuadContour],
     decoded: &[CubicContour],
     hits: &[llmfont_pathops::SelfIntersection],
     codepoint: char,
@@ -1271,84 +1275,4 @@ fn round_coord_i16(v: f64, codepoint: Option<char>) -> TtfResult<i16> {
         });
     }
     Ok(rounded as i16)
-}
-
-/// Decode a closed TrueType quadratic contour (including implied on-curve midpoints
-/// and all-off-curve contours) into exact degree-elevated `CubicContour` geometry.
-pub fn decode_quad_contour_to_cubic(points: &[QuadPoint]) -> TtfResult<Vec<CubicContour>> {
-    if points.is_empty() {
-        return Ok(Vec::new());
-    }
-    if points.len() < 2 {
-        return Err(TtfError::Cu2Qu(format!(
-            "quadratic contour has only {} point(s)",
-            points.len()
-        )));
-    }
-
-    let n = points.len();
-    let kp = |p: QuadPoint| Point::new(f64::from(p.x), f64::from(p.y));
-    let mid = |a: Point, b: Point| Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-
-    let (start_pt, first_idx) = if points[0].on_curve {
-        (kp(points[0]), 1)
-    } else if points[n - 1].on_curve {
-        (kp(points[n - 1]), 0)
-    } else {
-        (mid(kp(points[n - 1]), kp(points[0])), 0)
-    };
-
-    let end_limit = if points[0].on_curve {
-        n
-    } else if points[n - 1].on_curve {
-        n - 1
-    } else {
-        n
-    };
-
-    let mut segments = Vec::new();
-    let mut cursor = start_pt;
-    let mut i = first_idx;
-    while i < end_limit {
-        let p = points[i];
-        let p_f = kp(p);
-        if p.on_curve {
-            if cursor.distance(p_f) > 1e-9 {
-                segments.push(CubicSegment::from_line(cursor, p_f));
-            }
-            cursor = p_f;
-            i += 1;
-        } else {
-            let next = if i + 1 < end_limit {
-                points[i + 1]
-            } else {
-                // Wrap to start_pt (explicit or implied).
-                let end = start_pt;
-                segments.push(CubicSegment::from_quad(cursor, p_f, end));
-                cursor = end;
-                break;
-            };
-            let next_f = kp(next);
-            if next.on_curve {
-                segments.push(CubicSegment::from_quad(cursor, p_f, next_f));
-                cursor = next_f;
-                i += 2;
-            } else {
-                let implied = mid(p_f, next_f);
-                segments.push(CubicSegment::from_quad(cursor, p_f, implied));
-                cursor = implied;
-                i += 1;
-            }
-        }
-    }
-
-    if cursor.distance(start_pt) > 1e-9 {
-        segments.push(CubicSegment::from_line(cursor, start_pt));
-    }
-
-    if segments.is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![CubicContour::new(segments)])
-    }
 }

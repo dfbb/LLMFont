@@ -194,3 +194,231 @@ fn exclusive_write_lock_rejects_second_writer_while_allowing_concurrent_readonly
     assert_eq!(snap.astra_budget.max_calls, 5);
     assert_eq!(snap.astra_budget.remaining_calls(), 5);
 }
+
+#[test]
+fn finalize_stage1_samples_commits_atomically_merges_warnings_and_rolls_back_on_error() {
+    use std::collections::BTreeMap;
+    use llmfont_cli::{FailedSampleCommit, SampleOutcomeCommit};
+    use llmfont_core::{CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point};
+    use llmfont_kage::{ExpansionLimits, GlyphWikiIndex};
+    use llmfont_qa::QualityGateConfig;
+    use llmfont_vec::{
+        AcceptedSample, CleanupSummary, FailureStage, SampleAttemptFailure,
+        SampleExtractionOutcome, VectorizeMetrics, VectorizeMode,
+    };
+
+    let sample_rect = |ch: char, sid: &str| {
+        let segs = vec![
+            CubicSegment::from_line(Point::new(150.0, 80.0), Point::new(150.0, 700.0)),
+            CubicSegment::from_line(Point::new(150.0, 700.0), Point::new(850.0, 700.0)),
+            CubicSegment::from_line(Point::new(850.0, 700.0), Point::new(850.0, 80.0)),
+            CubicSegment::from_line(Point::new(850.0, 80.0), Point::new(150.0, 80.0)),
+        ];
+        CanonicalGlyph::try_new(
+            ch,
+            vec![CubicContour::new(segs)],
+            1000.0,
+            GlyphProvenance::SampleGlyph {
+                source_id: sid.into(),
+                rank: 0,
+            },
+        )
+        .unwrap()
+    };
+
+    let dir = tempdir().unwrap();
+    let charset = TargetCharset::standard().unwrap();
+    let gw_dump = dir.path().join("gw.txt");
+    let mut lines = String::new();
+    for ch in ['一', '十', '口', '日', '木', '水'] {
+        let cp = ch as u32;
+        lines.push_str(&format!("u{cp:04x} | u{cp:04x} | 1:0:0:20:100:180:100\n"));
+    }
+    std::fs::write(&gw_dump, lines).unwrap();
+    let gw_index = GlyphWikiIndex::compile_from_dumps(&gw_dump, None, &charset).unwrap();
+
+    let mut session =
+        WorkspaceSession::open_writer(dir.path(), sample_overrides(GlyphStandard::Gb, 5)).unwrap();
+
+    // Seed reused accepted sample '一', plus pending checkpoints for '十' and '口'.
+    let yi = sample_rect('一', "yi");
+    session
+        .init_glyph('一', GlyphPath::Sample, &charset, "in-yi", "stage1")
+        .unwrap();
+    session
+        .transition_glyph('一', GlyphStage::SampleExtracted, None, None, None, None)
+        .unwrap();
+    session
+        .record_accepted_glyph('一', &yi, "k-yi", Some(0.9))
+        .unwrap();
+    session
+        .init_glyph('十', GlyphPath::Sample, &charset, "in-shi", "stage1")
+        .unwrap();
+    session
+        .init_glyph('口', GlyphPath::Sample, &charset, "in-kou", "stage1")
+        .unwrap();
+
+    let mut existing = BTreeMap::new();
+    existing.insert('一', yi);
+
+    let failed = vec![FailedSampleCommit {
+        ch: '日',
+        input_hash: "in-ri".into(),
+        reason: "blank image".into(),
+        model_id: "stage1".into(),
+    }];
+    let shi = sample_rect('十', "shi");
+    let outcomes = vec![
+        SampleOutcomeCommit {
+            ch: '十',
+            sample_key: "k-shi".into(),
+            outcome: SampleExtractionOutcome::Accepted(Box::new(AcceptedSample {
+                glyph: shi,
+                source_id: "shi".into(),
+                rank: 0,
+                mode: VectorizeMode::Geometric,
+                metrics: VectorizeMetrics {
+                    iou: 0.99,
+                    center_shift_x_upm: 0.0,
+                    contour_count: 1,
+                    outer_contour_count: 1,
+                    hole_contour_count: 0,
+                    segment_count: 4,
+                    self_intersections: 0,
+                    missing_extrema: 0,
+                    input_components: 1,
+                    detached_components_preserved: true,
+                    input_holes: 0,
+                    counters_preserved: true,
+                    raster_width: 64,
+                    raster_height: 64,
+                },
+                cleanup: CleanupSummary {
+                    rolled_back_refit: false,
+                    input_contours: 1,
+                    output_contours: 1,
+                    input_segments: 4,
+                    output_segments: 4,
+                },
+                prior_failures: Vec::new(),
+            })),
+            winning_score: Some(0.95),
+            warnings: vec!["prior attempt failed".into()],
+        },
+        SampleOutcomeCommit {
+            ch: '口',
+            sample_key: "k-kou".into(),
+            outcome: SampleExtractionOutcome::FallbackToMissing {
+                codepoint: '口',
+                failures: vec![SampleAttemptFailure {
+                    source_id: "kou".into(),
+                    rank: 0,
+                    stage: FailureStage::Vectorization,
+                    reason: "empty".into(),
+                }],
+            },
+            winning_score: None,
+            warnings: Vec::new(),
+        },
+    ];
+    let mut extra_warnings = BTreeMap::new();
+    extra_warnings.insert('一', vec!["duplicate primary on 一".into()]);
+    extra_warnings.insert('十', vec!["duplicate primary on 十".into()]);
+
+    let rep = session
+        .finalize_stage1_samples(
+            &charset,
+            &existing,
+            &failed,
+            &outcomes,
+            &extra_warnings,
+            &gw_index,
+            GlyphStandard::Gb,
+            ExpansionLimits::default(),
+            &QualityGateConfig::default(),
+        )
+        .unwrap();
+
+    assert_eq!(rep.confirmed_sample_glyphs.len(), 2);
+    assert_eq!(
+        session.get_glyph('日').unwrap().unwrap().stage,
+        GlyphStage::FallbackToMissing
+    );
+    assert_eq!(
+        session.get_glyph('口').unwrap().unwrap().stage,
+        GlyphStage::FallbackToMissing
+    );
+    let shi_warns = rep
+        .sample_warnings
+        .iter()
+        .find(|(ch, _)| *ch == '十')
+        .map(|(_, ws)| ws.clone())
+        .unwrap();
+    assert!(shi_warns.iter().any(|w| w == "prior attempt failed"));
+    assert!(shi_warns.iter().any(|w| w == "duplicate primary on 十"));
+    let yi_warns = rep
+        .sample_warnings
+        .iter()
+        .find(|(ch, _)| *ch == '一')
+        .map(|(_, ws)| ws.clone())
+        .unwrap();
+    assert_eq!(yi_warns, vec!["duplicate primary on 一".to_string()]);
+
+    // Re-running reused warning merge MUST NOT duplicate existing entries.
+    let rep2 = session
+        .finalize_stage1_samples(
+            &charset,
+            &rep.confirmed_sample_glyphs,
+            &[],
+            &[],
+            &extra_warnings,
+            &gw_index,
+            GlyphStandard::Gb,
+            ExpansionLimits::default(),
+            &QualityGateConfig::default(),
+        )
+        .unwrap();
+    let yi_warns_2 = rep2
+        .sample_warnings
+        .iter()
+        .find(|(ch, _)| *ch == '一')
+        .map(|(_, ws)| ws.clone())
+        .unwrap();
+    assert_eq!(yi_warns_2, vec!["duplicate primary on 一".to_string()]);
+
+    // Atomicity/rollback: uninitialized '水' MUST roll back valid '木' failed group too.
+    let rollback_failed = vec![FailedSampleCommit {
+        ch: '木',
+        input_hash: "in-mu".into(),
+        reason: "corrupt".into(),
+        model_id: "stage1".into(),
+    }];
+    let bad_outcomes = vec![SampleOutcomeCommit {
+        ch: '水',
+        sample_key: "k-shui".into(),
+        outcome: SampleExtractionOutcome::FallbackToMissing {
+            codepoint: '水',
+            failures: Vec::new(),
+        },
+        winning_score: None,
+        warnings: Vec::new(),
+    }];
+    let err = session
+        .finalize_stage1_samples(
+            &charset,
+            &rep2.confirmed_sample_glyphs,
+            &rollback_failed,
+            &bad_outcomes,
+            &BTreeMap::new(),
+            &gw_index,
+            GlyphStandard::Gb,
+            ExpansionLimits::default(),
+            &QualityGateConfig::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, CliError::Input(_)));
+    assert!(
+        session.get_glyph('木').unwrap().is_none(),
+        "rollback must revert failed group commit on batch failure"
+    );
+}

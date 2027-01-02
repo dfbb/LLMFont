@@ -2,25 +2,24 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use llmfont_core::{CanonicalGlyph, GlyphProvenance, KangxiSvgIndex, TargetCharset};
+use llmfont_core::{KangxiSvgIndex, TargetCharset};
 use llmfont_gen::{
-    load_kangxi_excluded_codepoints, load_noto_sc_faces, CompressionConfig, ContentRefProviders,
-    FlowVecFontSynthesizer, MissingGlyphSynthesizer, SamplingConfig, StyleReferenceCandidate,
-    SynthesizerConditioning, NUM_REFERENCES,
+    load_kangxi_excluded_codepoints, CompressionConfig, ConditioningConfig, ConditioningSession,
+    SynthesisParams, NUM_REFERENCES,
 };
-use llmfont_kage::{extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex, KageStyle};
-use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
+use llmfont_kage::{ExpansionLimits, GlyphStandard, GlyphWikiIndex, KageStyle};
+use llmfont_pathops::CleanupConfig;
 use llmfont_qa::{
     render_contact_sheet, review_validation_sheet, AstraGlyphDiagnosis, AstraReviewOutcome,
     AstraSuggestedAction, ContactSheetEntry, ContactSheetOptions, QaError,
 };
-use llmfont_ttf::{deliver_ttf_to_file, DeliveryOptions, FontMetadata, StylePairing};
+use llmfont_ttf::{deliver_ttf_to_file, DeliveryOptions, FontMetadata, NotoBundle, StylePairing};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
     prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle, verify_and_load_noto_bundle,
     GlyphWikiPrepareReport, ModelPaths, ModelPrepareReport, NotoPrepareReport, ReqwestFetcher,
-    FLOWVECFONT_ASSET_ID, GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID,
+    GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID,
 };
 use crate::astra::{
     validate_astra_model, AstraFallbackKind, BudgetedAstraGate, CodexAstraConfig, CodexTransport,
@@ -31,6 +30,7 @@ use crate::cli::{Cli, Commands, CompileArgs, PrepareArgs, StatusArgs, ValidateAr
 use crate::error::{CliError, CliResult, ExitCode};
 use crate::session::WorkspaceSession;
 use crate::store::{StatusSnapshot, WorkspaceOverrides};
+use crate::synth_launch::{load_synthesizer, resolve_synthesizer_target, SynthesizerLaunchRequest};
 
 const DEFAULT_GLYPHWIKI_DUMP: &str = "3rd/glyphwiki/dump_newest_only.txt";
 const DEFAULT_GLYPHWIKI_ALL_VERSIONS: &str = "3rd/glyphwiki/dump_all_versions.txt";
@@ -422,7 +422,7 @@ pub fn run_validate(args: &ValidateArgs) -> CliResult<ValidationRunReport> {
             reason: "GlyphWiki index required for validate; run `llmfont prepare`".into(),
         })?;
     let index = GlyphWikiIndex::load_from_path(Path::new(&gw_rec.path))?;
-    let style_pool: Vec<CanonicalGlyph> = session
+    let style_pool: Vec<llmfont_core::CanonicalGlyph> = session
         .load_all_accepted_sample_glyphs()?
         .into_iter()
         .map(|(_, g)| g)
@@ -434,10 +434,15 @@ pub fn run_validate(args: &ValidateArgs) -> CliResult<ValidationRunReport> {
         )));
     }
 
-    let noto_faces = session
-        .get_asset(NOTO_ASSET_ID)?
-        .and_then(|r| PathBuf::from(r.path).parent().map(load_noto_sc_faces))
-        .unwrap_or_default();
+    let noto_bundle: Option<NotoBundle> = if session.get_asset(NOTO_ASSET_ID)?.is_some() {
+        Some(verify_and_load_noto_bundle(
+            &session,
+            session.config().noto_pairing,
+            &charset,
+        )?)
+    } else {
+        None
+    };
     let kangxi_index = args
         .kangxi_dir
         .as_deref()
@@ -447,73 +452,59 @@ pub fn run_validate(args: &ValidateArgs) -> CliResult<ValidationRunReport> {
         .as_deref()
         .and_then(|d| load_kangxi_excluded_codepoints(d).ok());
     let limits = ExpansionLimits::default();
-    let providers = ContentRefProviders {
-        noto_serif_sc: noto_faces.first(),
-        noto_sans_sc: noto_faces.get(1),
-        kangxi: kangxi_index.as_ref(),
-        kangxi_excluded: kangxi_excluded.as_ref(),
-        kage_index: Some(&index),
-        kage_standard: glyph_standard,
-        kage_style: KageStyle::Mincho,
-        kage_limits: limits,
-    };
-
     let cleanup_cfg = CleanupConfig::default();
     let compression = CompressionConfig::default();
-    let mut synthesizer = load_validate_synthesizer(&session, args, cleanup_cfg)?;
-    let style_candidates: Vec<StyleReferenceCandidate> = style_pool
-        .iter()
-        .filter_map(|g| {
-            let ch = g.codepoint();
-            extract_skeleton(&index, ch, glyph_standard, limits)
-                .ok()
-                .map(|skeleton| StyleReferenceCandidate {
-                    codepoint: ch,
-                    glyph: g.clone(),
-                    skeleton,
-                })
-        })
-        .collect();
-    let usable_candidates = synthesizer.precache_style_candidates(&style_candidates, &compression);
+
+    let launch_target = resolve_synthesizer_target(
+        Some(&session),
+        &SynthesizerLaunchRequest {
+            flowvecfont_ckpt: args.flowvecfont_ckpt.as_deref(),
+            extended_vae: args.extended_vae.as_deref(),
+            #[cfg(feature = "fontdiffuser")]
+            generator: args.generator,
+            #[cfg(feature = "fontdiffuser")]
+            fontdiffuser_dir: args.fontdiffuser_dir.as_deref(),
+        },
+    )?;
+    let mut synthesizer = load_synthesizer(&launch_target, cleanup_cfg)?;
+
+    let cond_session = ConditioningSession::new(
+        &index,
+        noto_bundle.as_ref().and_then(NotoBundle::serif_sc),
+        noto_bundle.as_ref().and_then(NotoBundle::sans_sc),
+        kangxi_index.as_ref(),
+        kangxi_excluded.as_ref(),
+        &style_pool,
+        ConditioningConfig {
+            glyph_standard,
+            kage_style: KageStyle::Mincho,
+            kage_limits: limits,
+            cleanup_config: cleanup_cfg,
+            compression,
+            max_len: synthesizer.codec_max_len(),
+            upem: llmfont_core::CANONICAL_UPEM,
+        },
+    );
+    let usable_candidates =
+        synthesizer.precache_style_candidates(cond_session.screened_candidates(), &compression);
     if usable_candidates.len() < NUM_REFERENCES {
-        return Err(CliError::Gen(llmfont_gen::GenError::InsufficientStyleReferences {
-            available: usable_candidates.len(),
-            required: NUM_REFERENCES,
-        }));
+        return Err(CliError::Gen(
+            llmfont_gen::GenError::InsufficientStyleReferences {
+                available: usable_candidates.len(),
+                required: NUM_REFERENCES,
+            },
+        ));
     }
 
+    let params = SynthesisParams::new(42)
+        .with_compression(compression)
+        .with_cleanup_config(cleanup_cfg);
     let mut entries = Vec::with_capacity(target_chars.len());
     for ch in target_chars {
-        let target_skel = extract_skeleton(&index, ch, glyph_standard, limits).ok();
-        let outcome = synthesizer.synthesize(&SynthesizerConditioning {
-            codepoint: ch,
-            skeleton: target_skel.as_ref(),
-            glyphwiki_index: &index,
-            glyph_standard,
-            style_pool: &style_pool,
-            style_candidates: &usable_candidates,
-            providers: &providers,
-            seed: 42,
-            sampling: SamplingConfig::default(),
-            cleanup_config: &cleanup_cfg,
-            compression: &compression,
-        })?;
-        let content_glyphs: Vec<CanonicalGlyph> = outcome
-            .content_refs
-            .slots
-            .iter()
-            .filter_map(|s| {
-                cleanup_outline(
-                    &s.outline,
-                    GlyphProvenance::NotoFallback,
-                    MetricsPolicy::HanCentered1000,
-                    &cleanup_cfg,
-                )
-                .ok()
-            })
-            .collect();
-        let style_glyphs: Vec<CanonicalGlyph> =
-            outcome.style_refs.iter().map(|r| r.glyph.clone()).collect();
+        let cond = cond_session.resolve_character(ch)?;
+        let outcome = synthesizer.synthesize(&cond, &cond_session, &params)?;
+        let content_glyphs = cond.cleaned_content_refs(&cleanup_cfg);
+        let style_glyphs = cond.style_ref_glyphs();
         entries.push(ContactSheetEntry {
             codepoint: ch,
             candidate: outcome.glyph,
@@ -537,43 +528,6 @@ pub fn run_validate(args: &ValidateArgs) -> CliResult<ValidationRunReport> {
         &model_id,
         args.offline,
     )
-}
-
-fn load_validate_synthesizer(
-    session: &WorkspaceSession,
-    args: &ValidateArgs,
-    cleanup_cfg: CleanupConfig,
-) -> CliResult<Box<dyn MissingGlyphSynthesizer>> {
-    #[cfg(feature = "fontdiffuser")]
-    if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
-        eprintln!("{}", llmfont_gen::fontdiffuser::FONTDIFFUSER_LICENSE_NOTICE);
-        let fd_dir = args
-            .fontdiffuser_dir
-            .as_deref()
-            .ok_or_else(|| CliError::AssetVerification {
-                asset: "model:fontdiffuser".into(),
-                reason: "pass --fontdiffuser-dir with --generator fontdiffuser".into(),
-            })?;
-        return Ok(Box::new(llmfont_gen::FontDiffuserSynthesizer::load(fd_dir)?));
-    }
-
-    let fvf_path = if let Some(p) = &args.flowvecfont_ckpt {
-        p.clone()
-    } else {
-        let rec = session
-            .get_asset(FLOWVECFONT_ASSET_ID)?
-            .ok_or_else(|| CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: "FlowVecFont-REF/XL weights required for validate; run `llmfont prepare` or pass --flowvecfont-ckpt".into(),
-            })?;
-        PathBuf::from(rec.path)
-    };
-    let ext_vae = session.resolve_promoted_extended_vae_path(args.extended_vae.as_deref())?;
-    Ok(Box::new(FlowVecFontSynthesizer::load(
-        &fvf_path,
-        ext_vae.as_deref(),
-        cleanup_cfg,
-    )?))
 }
 
 /// Core testable seam for `llmfont validate`: renders Contact Sheet PNG, routes through

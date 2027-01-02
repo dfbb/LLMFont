@@ -50,8 +50,9 @@ pub enum BuildStage {
 }
 
 #[cfg(feature = "fontdiffuser")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum GeneratorChoice {
+    #[default]
     Flowvecfont,
     FontDiffuser,
 }

@@ -111,6 +111,13 @@ pub enum ManifestDiagnosticKind {
     EmptySourceId,
 }
 
+impl ManifestDiagnosticKind {
+    /// Returns whether this diagnostic is a non-fatal warning rather than a fatal manifest error.
+    pub fn is_warning(self) -> bool {
+        matches!(self, Self::DuplicatePrimary)
+    }
+}
+
 /// Single diagnostic emitted when validating a manifest entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestDiagnostic {
@@ -384,16 +391,7 @@ pub fn discover_calligraphy_dataset(
                 SubdirKind::CharDir { ch, mut files } => {
                     files.sort_by(|a, b| a.0.cmp(&b.0));
                     for (_, img_path) in files {
-                        let stem = img_path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("sample");
-                        char_dir_samples.push(DiscoveredSample {
-                            source_id: format!("{root_label}/{ch}/{stem}"),
-                            path: img_path,
-                            character: ch,
-                            style: Some(root_label.to_string()),
-                        });
+                        char_dir_samples.push(build_discovered_sample(root_label, ch, img_path));
                     }
                 }
                 SubdirKind::EmptyOrUnrelated => {}
@@ -420,18 +418,7 @@ pub fn discover_calligraphy_dataset(
         flat_samples.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         return Ok(flat_samples
             .into_iter()
-            .map(|(ch, _, path)| {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sample");
-                DiscoveredSample {
-                    source_id: format!("{root_label}/{ch}/{stem}"),
-                    path,
-                    character: ch,
-                    style: Some(root_label.to_string()),
-                }
-            })
+            .map(|(ch, _, path)| build_discovered_sample(root_label, ch, path))
             .collect());
     }
     Ok(Vec::new())
@@ -525,20 +512,24 @@ fn collect_style_dir_samples(style_name: &str, style_dir: &Path) -> ImgResult<Ve
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (_, path) in files {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("sample");
-            out.push(DiscoveredSample {
-                source_id: format!("{style_name}/{ch}/{stem}"),
-                path,
-                character: ch,
-                style: Some(style_name.to_string()),
-            });
+            out.push(build_discovered_sample(style_name, ch, path));
         }
     }
 
     Ok(out)
+}
+
+fn build_discovered_sample(style: &str, character: char, path: PathBuf) -> DiscoveredSample {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sample");
+    DiscoveredSample {
+        source_id: format!("{style}/{character}/{stem}"),
+        path,
+        character,
+        style: Some(style.to_string()),
+    }
 }
 
 fn parse_char_stem(stem: &str) -> Option<char> {

@@ -1,15 +1,13 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 
 use llmfont_core::{
     CanonicalGlyph, CubicContour, CubicSegment, FillRule, GlyphProvenance, Point, RawOutline,
     RepairDirective as CoreRepairDirective, HAN_ADVANCE_WIDTH,
 };
 use llmfont_gen::{
-    load_noto_sc_faces, stage3_overflow_fallback, validate_ref_xl_source, CompressionConfig,
-    ContentRefProviders, FlowConfig, FvfVaeConfig, GenError, RepairDirective, SamplingConfig,
-    SynthesizerConditioning,
+    stage3_overflow_fallback, validate_ref_xl_source, ConditioningConfig, ConditioningSession,
+    ContentRefProviders, FlowConfig, FvfVaeConfig, GenError, MissingGlyphSynthesizer,
+    RepairDirective, ResolvedConditioning, SynthesisOutcome, SynthesisParams,
 };
 use llmfont_kage::{
     extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex, IndexDiagnostics, KageStyle,
@@ -290,18 +288,6 @@ fn build_tiny_ref_xl_source(vae: &FvfVaeConfig, flow: &FlowConfig) -> InMemoryTe
     src
 }
 
-fn find_system_ttf() -> Option<PathBuf> {
-    [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
-}
-
 #[test]
 fn repair_directive_is_reexported_from_llmfont_core() {
     let dir: RepairDirective = CoreRepairDirective::BrushFallback { round: 2 };
@@ -387,66 +373,38 @@ fn in_memory_tensor_source_validates_ref_xl_contract_and_rejects_violations() {
 }
 
 #[test]
-fn load_noto_sc_faces_handles_manifest_and_missing_dirs() {
-    let missing = std::env::temp_dir().join(format!("llmfont_no_noto_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&missing);
-    assert!(load_noto_sc_faces(&missing).is_empty());
-
-    let Some(sample_ttf) = find_system_ttf() else {
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("llmfont_noto_test_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let serif_path = dir.join("custom-serif.ttf");
-    let sans_path = dir.join("custom-sans.ttf");
-    fs::copy(&sample_ttf, &serif_path).unwrap();
-    fs::copy(&sample_ttf, &sans_path).unwrap();
-    fs::write(
-        dir.join("noto-manifest.json"),
-        r#"{"serif_sc":"custom-serif.ttf","sans_sc":"custom-sans.ttf"}"#,
-    )
-    .unwrap();
-
-    let faces = load_noto_sc_faces(&dir);
-    assert_eq!(faces.len(), 2);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn stage3_overflow_fallback_passes_child_skeletons_not_parent_skeleton() {
     let idx = composite_glyphwiki_index();
-    let skel = extract_skeleton(&idx, '材', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
-    let style_pool = vec![rect_glyph('口', 150.0, 80.0, 850.0, 720.0)];
-    let providers = ContentRefProviders {
-        noto_serif_sc: None,
-        noto_sans_sc: None,
-        kangxi: None,
-        kangxi_excluded: None,
-        kage_index: Some(&idx),
-        kage_standard: GlyphStandard::Gb,
-        kage_style: KageStyle::Mincho,
-        kage_limits: ExpansionLimits::default(),
-    };
+    let style_pool = vec![
+        rect_glyph('口', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('木', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('才', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('林', 150.0, 80.0, 850.0, 720.0),
+    ];
     let cleanup = CleanupConfig::default();
-    let compression = CompressionConfig::default();
-    let req = SynthesizerConditioning {
-        codepoint: '材',
-        skeleton: Some(&skel),
-        glyphwiki_index: &idx,
-        glyph_standard: GlyphStandard::Gb,
-        style_pool: &style_pool,
-        style_candidates: &[],
-        providers: &providers,
-        seed: 7,
-        sampling: SamplingConfig::default(),
-        cleanup_config: &cleanup,
-        compression: &compression,
-    };
+    let session = ConditioningSession::new(
+        &idx,
+        None,
+        None,
+        None,
+        None,
+        &style_pool,
+        ConditioningConfig {
+            glyph_standard: GlyphStandard::Gb,
+            cleanup_config: cleanup,
+            ..ConditioningConfig::default()
+        },
+    );
+    let cond = session.resolve_character('材').unwrap();
+    let skel = cond.skeleton.as_ref().unwrap();
 
     let mut seen_children = Vec::new();
-    let (assembled, used_jp) =
-        stage3_overflow_fallback(&req, |comp_cp, child_skel, child_refs, _seed| {
+    let (assembled, used_jp) = stage3_overflow_fallback(
+        &cond,
+        &session,
+        7,
+        &cleanup,
+        |comp_cp, child_skel, child_refs, _seed| {
             assert_ne!(
                 child_skel.variant.final_name, skel.variant.final_name,
                 "Stage 3 must pass child skeleton, never parent skeleton"
@@ -460,8 +418,9 @@ fn stage3_overflow_fallback_passes_child_skeletons_not_parent_skeleton() {
                 raw_len: 999,
                 max_len: 256,
             })
-        })
-        .expect("stage3 fallback succeeds using child brush fallback");
+        },
+    )
+    .expect("stage3 fallback succeeds using child brush fallback");
 
     assert!(!used_jp);
     assert_eq!(
@@ -491,19 +450,34 @@ fn stage3_overflow_fallback_passes_child_skeletons_not_parent_skeleton() {
     );
 
     // Non-Unicode child + Japan-fallback child must resolve cleanly and set used_japan_fallback.
-    let skel_jp = extract_skeleton(&idx, '林', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
-    let req_jp = SynthesizerConditioning {
-        codepoint: '林',
-        skeleton: Some(&skel_jp),
-        ..req
-    };
+    let mut style_pool_jp = style_pool;
+    style_pool_jp.push(rect_glyph('材', 150.0, 80.0, 850.0, 720.0));
+    let session_jp = ConditioningSession::new(
+        &idx,
+        None,
+        None,
+        None,
+        None,
+        &style_pool_jp,
+        ConditioningConfig {
+            glyph_standard: GlyphStandard::Gb,
+            cleanup_config: cleanup,
+            ..ConditioningConfig::default()
+        },
+    );
+    let cond_jp = session_jp.resolve_character('林').unwrap();
     let mut seen_jp_names = Vec::new();
-    let (assembled_jp, used_jp_2) =
-        stage3_overflow_fallback(&req_jp, |_comp_cp, child_skel, _child_refs, _seed| {
+    let (assembled_jp, used_jp_2) = stage3_overflow_fallback(
+        &cond_jp,
+        &session_jp,
+        7,
+        &cleanup,
+        |_comp_cp, child_skel, _child_refs, _seed| {
             seen_jp_names.push(child_skel.variant.final_name.clone());
             Ok(rect_glyph('口', 200.0, 100.0, 800.0, 700.0))
-        })
-        .expect("non-Unicode + Japan-fallback stage3 succeeds");
+        },
+    )
+    .expect("non-Unicode + Japan-fallback stage3 succeeds");
     assert!(used_jp_2, "Japan-fallback child must propagate used_japan_fallback=true");
     assert_eq!(seen_jp_names, vec!["cdp-left".to_string(), "u53e3-j".to_string()]);
     assembled_jp.validate().unwrap();
@@ -672,38 +646,35 @@ fn stage3_overflow_fallback_routes_incomplete_decomposition_to_brush_fallback() 
     let base_skel = extract_skeleton(&idx, '材', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();
     assert!(base_skel.has_reliable_decomposition);
 
-    let style_pool = vec![rect_glyph('口', 150.0, 80.0, 850.0, 720.0)];
-    let providers = ContentRefProviders {
-        noto_serif_sc: None,
-        noto_sans_sc: None,
-        kangxi: None,
-        kangxi_excluded: None,
-        kage_index: Some(&idx),
-        kage_standard: GlyphStandard::Gb,
-        kage_style: KageStyle::Mincho,
-        kage_limits: ExpansionLimits::default(),
-    };
+    let style_pool = vec![
+        rect_glyph('口', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('木', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('才', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('林', 150.0, 80.0, 850.0, 720.0),
+    ];
     let cleanup = CleanupConfig::default();
-    let compression = CompressionConfig::default();
+    let session = ConditioningSession::new(
+        &idx,
+        None,
+        None,
+        None,
+        None,
+        &style_pool,
+        ConditioningConfig {
+            glyph_standard: GlyphStandard::Gb,
+            cleanup_config: cleanup,
+            ..ConditioningConfig::default()
+        },
+    );
 
     // Case 1: inline top-level strokes present even if caller sets stale has_reliable_decomposition=true.
     let mut inline_skel = base_skel.clone();
     inline_skel.top_level_inline_strokes = 3;
-    let req_inline = SynthesizerConditioning {
-        codepoint: '材',
-        skeleton: Some(&inline_skel),
-        glyphwiki_index: &idx,
-        glyph_standard: GlyphStandard::Gb,
-        style_pool: &style_pool,
-        style_candidates: &[],
-        providers: &providers,
-        seed: 7,
-        sampling: SamplingConfig::default(),
-        cleanup_config: &cleanup,
-        compression: &compression,
-    };
+    let cond_inline = session
+        .resolve_character_with_skeleton('材', Some(inline_skel))
+        .unwrap();
     let mut called = false;
-    let (g1, _) = stage3_overflow_fallback(&req_inline, |_, _, _, _| {
+    let (g1, _) = stage3_overflow_fallback(&cond_inline, &session, 7, &cleanup, |_, _, _, _| {
         called = true;
         Ok(rect_glyph('木', 200.0, 100.0, 800.0, 700.0))
     })
@@ -714,12 +685,11 @@ fn stage3_overflow_fallback_routes_incomplete_decomposition_to_brush_fallback() 
     // Case 2: invalid top-level partition even if has_reliable_decomposition=true.
     let mut bad_part_skel = base_skel;
     bad_part_skel.has_valid_top_level_partition = false;
-    let req_bad_part = SynthesizerConditioning {
-        skeleton: Some(&bad_part_skel),
-        ..req_inline
-    };
+    let cond_bad_part = session
+        .resolve_character_with_skeleton('材', Some(bad_part_skel))
+        .unwrap();
     let mut called2 = false;
-    let (g2, _) = stage3_overflow_fallback(&req_bad_part, |_, _, _, _| {
+    let (g2, _) = stage3_overflow_fallback(&cond_bad_part, &session, 7, &cleanup, |_, _, _, _| {
         called2 = true;
         Ok(rect_glyph('木', 200.0, 100.0, 800.0, 700.0))
     })
@@ -729,13 +699,95 @@ fn stage3_overflow_fallback_routes_incomplete_decomposition_to_brush_fallback() 
 }
 
 #[test]
+fn narrow_synthesizer_seam_consumes_resolved_conditioning_directly() {
+    struct StubSynth {
+        seen_codepoints: Vec<char>,
+    }
+
+    impl MissingGlyphSynthesizer for StubSynth {
+        fn model_name(&self) -> &'static str {
+            "stub"
+        }
+
+        fn active_max_len(&self) -> usize {
+            256
+        }
+
+        fn synthesize(
+            &mut self,
+            cond: &ResolvedConditioning,
+            _session: &ConditioningSession<'_>,
+            _params: &SynthesisParams,
+        ) -> Result<SynthesisOutcome, GenError> {
+            self.seen_codepoints.push(cond.codepoint);
+            Ok(SynthesisOutcome {
+                glyph: rect_glyph(cond.codepoint, 180.0, 80.0, 820.0, 720.0),
+                used_stage3_fallback: false,
+                used_japan_fallback: cond.used_japan_fallback,
+                style_refs: cond.style_refs.clone(),
+                content_refs: cond.content_refs.clone(),
+            })
+        }
+
+        fn execute_repair(
+            &mut self,
+            cond: &ResolvedConditioning,
+            _session: &ConditioningSession<'_>,
+            _params: &SynthesisParams,
+            _directive: &RepairDirective,
+        ) -> Result<CanonicalGlyph, GenError> {
+            Ok(rect_glyph(cond.codepoint, 200.0, 100.0, 800.0, 700.0))
+        }
+    }
+
+    let idx = composite_glyphwiki_index();
+    let style_pool = vec![
+        rect_glyph('口', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('木', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('才', 150.0, 80.0, 850.0, 720.0),
+        rect_glyph('林', 150.0, 80.0, 850.0, 720.0),
+    ];
+    let session = ConditioningSession::new(&idx, None, None, None, None, &style_pool, ConditioningConfig::default());
+    let cond = session.resolve_character('材').unwrap();
+    let params = SynthesisParams::new(42);
+    let mut synth = StubSynth {
+        seen_codepoints: Vec::new(),
+    };
+
+    assert_eq!(synth.codec_max_len(), Some(256));
+    let batch = synth.synthesize_batch(&[(&cond, &params)], &session);
+    assert_eq!(batch.len(), 1);
+    let out = batch.into_iter().next().unwrap().unwrap();
+    assert_eq!(out.style_refs.map(|r| r.codepoint), cond.style_ref_codepoints());
+    assert_eq!(synth.seen_codepoints, vec!['材']);
+    let repaired = synth
+        .execute_repair(
+            &cond,
+            &session,
+            &params,
+            &RepairDirective::BrushFallback { round: 1 },
+        )
+        .unwrap();
+    assert_eq!(repaired.codepoint(), '材');
+}
+
+#[test]
 fn reassemble_tightly_aligns_generated_ink_bbox_and_mix64_seed_is_per_codepoint() {
     use llmfont_gen::{mix64_seed, reassemble_from_components};
 
-    // Per-glyph seed determinism: independent of batch slot ordering.
+    // Per-glyph seed determinism: independent of batch slot ordering (B=1 vs B=8).
     assert_eq!(mix64_seed(42, '中'), mix64_seed(42, '中'));
     assert_ne!(mix64_seed(42, '中'), mix64_seed(42, '永'));
     assert_ne!(mix64_seed(42, '中'), mix64_seed(43, '中'));
+    let batch8 = ['一', '十', '口', '木', '才', '林', '材', '永'];
+    let b1_seeds: Vec<u64> = batch8.iter().map(|&ch| mix64_seed(42, ch)).collect();
+    let mut rev = batch8;
+    rev.reverse();
+    let b8_rev_seeds: Vec<u64> = rev.iter().map(|&ch| mix64_seed(42, ch)).collect();
+    for (i, &ch) in batch8.iter().enumerate() {
+        let rev_pos = rev.iter().position(|&c| c == ch).unwrap();
+        assert_eq!(b1_seeds[i], b8_rev_seeds[rev_pos]);
+    }
 
     let idx = composite_glyphwiki_index();
     let skel = extract_skeleton(&idx, '材', GlyphStandard::Gb, ExpansionLimits::default()).unwrap();

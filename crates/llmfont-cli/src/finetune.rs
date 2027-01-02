@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
 
 use llmfont_core::{CanonicalGlyph, KangxiSvgIndex};
 use llmfont_gen::{
@@ -11,7 +10,7 @@ use llmfont_gen::{
     PromotionGateThresholds, SamplingConfig, VaeTrainConfig, CHECKPOINT_POINTER_FILE,
     PROMOTION_CANDIDATE,
 };
-use llmfont_mlx::{AdamW, CheckpointArchive, MemoryPressureController, SafetensorsAsset, TensorSource};
+use llmfont_mlx::{AdamW, MemoryPressureController, OpenedTensorSource};
 use llmfont_pathops::CleanupConfig;
 use serde::{Deserialize, Serialize};
 
@@ -34,14 +33,6 @@ const DEFAULT_FINETUNE_CANDIDATES_1024: &[char] = &[
     '一', '十', '口', '日', '中', '木', '水', '永', '田', '明',
     '墟', '淮', '溭', '竉', '箾', '豶',
 ];
-
-fn open_checkpoint_source(path: &Path) -> CliResult<Box<dyn TensorSource>> {
-    if matches!(path.extension().and_then(|e| e.to_str()), Some("ckpt" | "pth")) {
-        Ok(Box::new(CheckpointArchive::open(path)?))
-    } else {
-        Ok(Box::new(SafetensorsAsset::open(path)?))
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinetuneVaeReport {
@@ -123,9 +114,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
             )?;
             (v, o, state.rng_step, state.dataset_cursor)
         } else {
-            let mut source = open_checkpoint_source(&ckpt_asset_path)?;
+            let mut source = OpenedTensorSource::open_path(&ckpt_asset_path)?;
             // Keep the newly extended VAE returned by `extend_max_len`.
-            let v = FvfVae::from_source(source.as_mut(), base_cfg)?
+            let v = FvfVae::from_source(&mut source, base_cfg)?
                 .extend_max_len(args.target_max_len)?;
             let o = AdamW::new(adamw_cfg)?;
             (v, o, 0u64, 0usize)
@@ -227,9 +218,9 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
     let mut gate_report = None;
     let mut promoted = false;
     if args.run_gate || args.promote {
-        let mut source = open_checkpoint_source(&ckpt_asset_path)?;
-        let base_vae = FvfVae::from_source(source.as_mut(), base_cfg)?;
-        let flow = FlowModel::from_source(source.as_mut(), FlowConfig::default_ref_xl())?;
+        let mut source = OpenedTensorSource::open_path(&ckpt_asset_path)?;
+        let base_vae = FvfVae::from_source(&mut source, base_cfg)?;
+        let flow = FlowModel::from_source(&mut source, FlowConfig::default_ref_xl())?;
 
         // P-08: partition real candidate glyphs by actual encoded token length (<=256 short vs >256 long).
         let mut all_gate_glyphs: Vec<CanonicalGlyph> = Vec::new();
@@ -269,6 +260,7 @@ pub fn run_finetune_vae(args: &FinetuneVaeArgs) -> CliResult<FinetuneVaeReport> 
                 glyph: short_owned[i].clone(),
                 score: 1.0,
                 rank: i,
+                artifact_hash: None,
             }
         });
         let content_refs = llmfont_gen::assemble_content_references(
@@ -345,7 +337,7 @@ mod tests {
             vec!['一', '永', '日']
         );
 
-        let kangxi_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kangxi-1716");
+        let kangxi_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kangxi-1716");
         if !kangxi_root.is_dir() {
             return;
         }

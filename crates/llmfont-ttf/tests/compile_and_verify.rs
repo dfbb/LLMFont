@@ -881,3 +881,143 @@ fn exempts_tilted_sub_pixel_cw_outer_needle_within_error_bound_while_rejecting_c
         "CCW diagonal inner counter must NOT be exempted"
     );
 }
+
+#[test]
+fn readback_with_proven_quads_verifies_exact_glyf_points_missing_entries_and_sample_iou() {
+    use std::collections::HashMap;
+    use llmfont_ttf::{convert_glyph_to_quad, verify_ttf_bytes, QuadGlyph, TtfError};
+
+    let cs = TargetCharset::standard().unwrap();
+    let glyphs = sample_subset_glyphs();
+    let opts = CompileOptions::default();
+    let compiled = compile_ttf_subset(&glyphs, &cs, &opts).expect("compile baseline");
+
+    let mut proven: HashMap<char, QuadGlyph> = HashMap::new();
+    let mut expected_max_err = 0.0_f64;
+    for g in &glyphs {
+        if !g.contours().is_empty() {
+            let qg = convert_glyph_to_quad(g, opts.cu2qu_max_error).expect("convert proven quad");
+            expected_max_err = expected_max_err.max(qg.max_error);
+            proven.insert(g.codepoint(), qg);
+        }
+    }
+
+    let base_exp = ReadbackExpectations {
+        expected_codepoints: glyphs.iter().map(|g| g.codepoint()).collect(),
+        legacy_pua_aliases: LEGACY_PUA_MAPPINGS
+            .iter()
+            .filter(|m| (m.gb18030_2022 as u32) >= 0x20000 || m.gb18030_2022 == '\u{9FB4}')
+            .map(|m| (m.legacy_pua, m.gb18030_2022))
+            .collect(),
+        space_codepoints: vec![' ', '\u{3000}'],
+        non_space_codepoints: glyphs
+            .iter()
+            .map(|g| g.codepoint())
+            .filter(|&c| c != ' ' && c != '\u{3000}')
+            .collect(),
+        original_glyphs: glyphs.clone(),
+        proven_quads: Some(proven.clone()),
+        ..ReadbackExpectations::default()
+    };
+
+    // 1. Untampered TTF passes and reports the proven max_cu2qu_error accurately.
+    let report = verify_ttf_bytes(&compiled.bytes, &base_exp).expect("proven readback passes");
+    assert!(report.checksum_valid);
+    assert_eq!(report.verified_samples, 1);
+    assert!(report.min_sample_iou.unwrap() >= 0.99);
+    assert!((report.max_cu2qu_error - expected_max_err).abs() < 1e-9);
+
+    // 2. Shift '口' inner counter by +1 UPM: valid checksums, winding, <= 2.5 error, > 0.99 IoU,
+    // so external verification passes — but exact point-for-point proven_quads MUST reject it.
+    let shifted_glyphs: Vec<CanonicalGlyph> = glyphs
+        .iter()
+        .map(|g| {
+            if g.codepoint() == '口' {
+                CanonicalGlyph::try_new(
+                    '口',
+                    vec![
+                        rect_cw(150.0, 80.0, 850.0, 720.0),
+                        rect_ccw(281.0, 210.0, 721.0, 590.0),
+                    ],
+                    CANONICAL_UPEM,
+                    GlyphProvenance::SampleGlyph {
+                        source_id: "sample-kou".into(),
+                        rank: 0,
+                    },
+                )
+                .unwrap()
+            } else {
+                g.clone()
+            }
+        })
+        .collect();
+    let shifted_ttf = compile_ttf_subset(&shifted_glyphs, &cs, &opts).expect("compile shifted");
+    let external_exp = ReadbackExpectations {
+        proven_quads: None,
+        ..base_exp.clone()
+    };
+    verify_ttf_bytes(&shifted_ttf.bytes, &external_exp)
+        .expect("1-UPM shift stays within external Hausdorff/IoU policy");
+    let err = verify_ttf_bytes(&shifted_ttf.bytes, &base_exp).unwrap_err();
+    assert!(
+        matches!(err, TtfError::Verification(ref m) if m.contains("point") || m.contains("contour")),
+        "expected point mismatch error, got: {err:?}"
+    );
+
+    // 3. Missing entry in proven_quads must fail loudly rather than skipping verification.
+    let mut missing_proven = proven.clone();
+    missing_proven.remove(&'A');
+    let missing_exp = ReadbackExpectations {
+        proven_quads: Some(missing_proven),
+        ..base_exp.clone()
+    };
+    let err = verify_ttf_bytes(&compiled.bytes, &missing_exp).unwrap_err();
+    assert!(
+        matches!(err, TtfError::Verification(ref m) if m.contains("proven")),
+        "expected missing proven QuadGlyph error, got: {err:?}"
+    );
+
+    // 4. Proven max_error exceeding expectations.max_cu2qu_error must fail.
+    let mut bad_err_proven = proven;
+    bad_err_proven.get_mut(&'A').unwrap().max_error = 9.0;
+    let bad_err_exp = ReadbackExpectations {
+        proven_quads: Some(bad_err_proven),
+        ..base_exp.clone()
+    };
+    let err = verify_ttf_bytes(&compiled.bytes, &bad_err_exp).unwrap_err();
+    assert!(
+        matches!(err, TtfError::Verification(ref m) if m.contains("cu2qu error")),
+        "expected cu2qu error bound failure, got: {err:?}"
+    );
+
+    // 5. Sample Glyph IoU check still fires even when proven_quads matches the binary glyf.
+    let mut bad_sample_exp = base_exp;
+    bad_sample_exp.original_glyphs = bad_sample_exp
+        .original_glyphs
+        .into_iter()
+        .map(|g| {
+            if g.codepoint() == '口' {
+                CanonicalGlyph::try_new(
+                    '口',
+                    vec![
+                        rect_cw(150.0, 80.0, 850.0, 720.0),
+                        rect_ccw(400.0, 320.0, 600.0, 480.0),
+                    ],
+                    CANONICAL_UPEM,
+                    GlyphProvenance::SampleGlyph {
+                        source_id: "sample-kou".into(),
+                        rank: 0,
+                    },
+                )
+                .unwrap()
+            } else {
+                g
+            }
+        })
+        .collect();
+    let err = verify_ttf_bytes(&compiled.bytes, &bad_sample_exp).unwrap_err();
+    assert!(
+        matches!(err, TtfError::Verification(ref m) if m.contains("IoU")),
+        "expected Sample Glyph IoU failure under proven_quads, got: {err:?}"
+    );
+}

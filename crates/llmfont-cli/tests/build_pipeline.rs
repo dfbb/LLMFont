@@ -1,39 +1,35 @@
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use common::create_staged_noto_dir;
 use llmfont_cli::{
     prepare_glyphwiki_index, prepare_noto_bundle, run_build_with_synthesizer, AssetFetcher,
     BuildArgs, BuildStage, CliError, ExitCode, GlyphPath, GlyphStage, MockCodexAdapter,
-    NotoPinManifest, NotoPinPackage, VectorizerChoice, WorkspaceOverrides, WorkspaceSession,
-    DEFAULT_ASTRA_MODEL,
+    VectorizerChoice, WorkspaceOverrides, WorkspaceSession, DEFAULT_ASTRA_MODEL,
 };
 use llmfont_core::{
     CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point, ReadOnlyFont,
     RepairDirective, TargetCharset,
 };
 use llmfont_gen::{
-    assemble_content_references, retrieve_style_references, ContentReferenceSet, GenError,
-    GenResult, MissingGlyphSynthesizer, SelectedStyleReference, StyleReferenceCandidate,
-    SynthesisOutcome, SynthesizerConditioning, NUM_REFERENCES,
+    can_fit_glyph_in_budget, CodecConfig, CompressionConfig, ConditioningSession, GenError,
+    GenResult, MissingGlyphSynthesizer, ResolvedConditioning, SynthesisOutcome, SynthesisParams,
 };
 use llmfont_img::{RawManifestEntry, SampleManifest};
-use llmfont_kage::{extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex};
-use llmfont_ttf::{compile_ttf_subset, CompileOptions, NotoFontSlot, StylePairing};
+use llmfont_kage::{GlyphStandard, GlyphWikiIndex};
+use llmfont_ttf::StylePairing;
 use llmfont_vec::{
     HybridPolicyConfig, SampleGlyphExtractor, StarVectorProvider, VectorizeConfig, VectorizeMode,
 };
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
 
 struct NoNet;
 impl AssetFetcher for NoNet {
@@ -48,17 +44,7 @@ fn rect_glyph(
     prov: GlyphProvenance,
     adv: f64,
 ) -> CanonicalGlyph {
-    if charset.is_space(ch) {
-        return CanonicalGlyph::try_new_for_charset(ch, Vec::new(), adv, prov, charset).unwrap();
-    }
-    let segs = vec![
-        CubicSegment::from_line(Point::new(150.0, 80.0), Point::new(150.0, 700.0)),
-        CubicSegment::from_line(Point::new(150.0, 700.0), Point::new(850.0, 700.0)),
-        CubicSegment::from_line(Point::new(850.0, 700.0), Point::new(850.0, 80.0)),
-        CubicSegment::from_line(Point::new(850.0, 80.0), Point::new(150.0, 80.0)),
-    ];
-    CanonicalGlyph::try_new_for_charset(ch, vec![CubicContour::new(segs)], adv, prov, charset)
-        .unwrap()
+    common::rect_glyph_bounds(ch, charset, prov, adv, 150.0, 80.0, 850.0, 700.0)
 }
 
 fn tiny_degenerate_glyph(ch: char, prov: GlyphProvenance) -> CanonicalGlyph {
@@ -103,75 +89,9 @@ fn write_sample_bmp(path: &Path, filled: bool, variant: u8) {
     fs::write(path, bmp).unwrap();
 }
 
-fn build_synthetic_ttf(chars: &[char], charset: &TargetCharset) -> Vec<u8> {
-    let glyphs: Vec<CanonicalGlyph> = chars
-        .iter()
-        .map(|&ch| {
-            let adv = if ch.is_ascii() { 500.0 } else { 1000.0 };
-            rect_glyph(ch, charset, GlyphProvenance::NotoFallback, adv)
-        })
-        .collect();
-    let opts = CompileOptions {
-        include_legacy_pua_aliases: false,
-        verify_readback: false,
-        ..CompileOptions::default()
-    };
-    compile_ttf_subset(&glyphs, charset, &opts).unwrap().bytes
-}
-
 fn stage_noto_and_gw(tmp: &Path, work: &Path, charset: &TargetCharset) {
     let noto_dir = tmp.join("noto");
-    fs::create_dir_all(&noto_dir).unwrap();
-    let (mut cjk, mut latin, mut symbols) = (Vec::new(), Vec::new(), Vec::new());
-    for &ch in charset.fallback_chars() {
-        let cp = ch as u32;
-        if cp <= 0x04FF || ch == ' ' {
-            latin.push(ch);
-        } else if (0x2460..=0x25FF).contains(&cp) || ch == '\u{20AC}' {
-            symbols.push(ch);
-        } else {
-            cjk.push(ch);
-        }
-    }
-    let specs = [
-        (NotoFontSlot::SerifSc, "NotoSerifSC-Regular.ttf", &cjk),
-        (NotoFontSlot::SansSc, "NotoSansSC-Regular.ttf", &cjk),
-        (NotoFontSlot::Serif, "NotoSerif-Regular.ttf", &latin),
-        (NotoFontSlot::Sans, "NotoSans-Regular.ttf", &latin),
-        (NotoFontSlot::Symbols, "NotoSansSymbols-Regular.ttf", &symbols),
-    ];
-    fs::write(noto_dir.join("OFL.txt"), b"SIL Open Font License 1.1\n").unwrap();
-    let mut packages = BTreeMap::new();
-    for (slot, filename, chars) in specs {
-        let bytes = build_synthetic_ttf(chars, charset);
-        fs::write(noto_dir.join(filename), &bytes).unwrap();
-        packages.insert(
-            slot.manifest_key().to_string(),
-            NotoPinPackage {
-                version: "2.004".into(),
-                license: "OFL-1.1".into(),
-                sha256: sha256_hex(&bytes),
-                url: None,
-                ofl_notice: Some("OFL.txt".into()),
-            },
-        );
-    }
-    let manifest = NotoPinManifest {
-        slots: llmfont_ttf::NotoPinManifest {
-            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
-            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
-            serif: Some("NotoSerif-Regular.ttf".into()),
-            sans: Some("NotoSans-Regular.ttf".into()),
-            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
-            math: None,
-        },
-        packages,
-    };
-    fs::write(
-        noto_dir.join("noto-manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    let _ = create_staged_noto_dir(&noto_dir, charset, None, false);
 
     let gw_dump = tmp.join("dump_newest_only.txt");
     let mut lines = String::with_capacity(charset.han_chars().len() * 44);
@@ -209,42 +129,6 @@ fn stage_noto_and_gw(tmp: &Path, work: &Path, charset: &TargetCharset) {
     prepare_glyphwiki_index(&mut session, &gw_dump, None, charset).unwrap();
 }
 
-fn synth_refs(
-    req: &SynthesizerConditioning<'_>,
-) -> ([SelectedStyleReference; NUM_REFERENCES], ContentReferenceSet) {
-    let style_cands: Vec<StyleReferenceCandidate> = req
-        .style_pool
-        .iter()
-        .filter_map(|g| {
-            extract_skeleton(
-                req.glyphwiki_index,
-                g.codepoint(),
-                req.glyph_standard,
-                ExpansionLimits::default(),
-            )
-            .ok()
-            .map(|skeleton| StyleReferenceCandidate {
-                codepoint: g.codepoint(),
-                glyph: g.clone(),
-                skeleton,
-            })
-        })
-        .collect();
-    let style_refs = match req.skeleton {
-        Some(sk) if style_cands.len() >= NUM_REFERENCES => {
-            retrieve_style_references(sk, req.codepoint, &style_cands).unwrap()
-        }
-        _ => std::array::from_fn(|i| SelectedStyleReference {
-            codepoint: req.style_pool[i].codepoint(),
-            glyph: req.style_pool[i].clone(),
-            score: 0.0,
-            rank: i,
-        }),
-    };
-    let content_refs = assemble_content_references(req.codepoint, req.providers).unwrap();
-    (style_refs, content_refs)
-}
-
 struct FakeSynth {
     calls: Arc<AtomicUsize>,
     hard_chars: BTreeSet<char>,
@@ -260,40 +144,44 @@ impl MissingGlyphSynthesizer for FakeSynth {
         256
     }
 
-    fn synthesize(&mut self, req: &SynthesizerConditioning<'_>) -> GenResult<SynthesisOutcome> {
+    fn synthesize(
+        &mut self,
+        cond: &ResolvedConditioning,
+        _session: &ConditioningSession<'_>,
+        _params: &SynthesisParams,
+    ) -> GenResult<SynthesisOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let (style_refs, content_refs) = synth_refs(req);
         let prov = GlyphProvenance::Generated {
             model: "flowvecfont-ref-xl".into(),
             refs: vec![],
             repair_round: 0,
         };
-        let glyph = if self.hard_chars.contains(&req.codepoint) {
-            tiny_degenerate_glyph(req.codepoint, prov)
+        let glyph = if self.hard_chars.contains(&cond.codepoint) {
+            tiny_degenerate_glyph(cond.codepoint, prov)
         } else {
-            rect_glyph(req.codepoint, &self.charset, prov, 1000.0)
+            rect_glyph(cond.codepoint, &self.charset, prov, 1000.0)
         };
         Ok(SynthesisOutcome {
             glyph,
             used_stage3_fallback: false,
-            used_japan_fallback: false,
-            style_refs,
-            content_refs,
+            used_japan_fallback: cond.used_japan_fallback,
+            style_refs: cond.style_refs.clone(),
+            content_refs: cond.content_refs.clone(),
         })
     }
 
     fn execute_repair(
         &mut self,
-        req: &SynthesizerConditioning<'_>,
+        cond: &ResolvedConditioning,
+        _session: &ConditioningSession<'_>,
+        _params: &SynthesisParams,
         directive: &RepairDirective,
-        _prior_style_refs: &[SelectedStyleReference; NUM_REFERENCES],
-        _prior_content_refs: &ContentReferenceSet,
     ) -> GenResult<CanonicalGlyph> {
         if matches!(directive, RepairDirective::Resample { .. }) {
             self.calls.fetch_add(1, Ordering::SeqCst);
         }
         Ok(tiny_degenerate_glyph(
-            req.codepoint,
+            cond.codepoint,
             GlyphProvenance::BrushFallback,
         ))
     }
@@ -597,7 +485,9 @@ fn sequence_overflow_routes_through_quality_gate_and_records_stage3_fallback() {
 
         fn synthesize(
             &mut self,
-            _req: &SynthesizerConditioning<'_>,
+            _cond: &ResolvedConditioning,
+            _session: &ConditioningSession<'_>,
+            _params: &SynthesisParams,
         ) -> GenResult<SynthesisOutcome> {
             Err(GenError::SequenceOverflow {
                 role: "target",
@@ -608,13 +498,13 @@ fn sequence_overflow_routes_through_quality_gate_and_records_stage3_fallback() {
 
         fn execute_repair(
             &mut self,
-            req: &SynthesizerConditioning<'_>,
+            cond: &ResolvedConditioning,
+            _session: &ConditioningSession<'_>,
+            _params: &SynthesisParams,
             _directive: &RepairDirective,
-            _prior_style_refs: &[SelectedStyleReference; NUM_REFERENCES],
-            _prior_content_refs: &ContentReferenceSet,
         ) -> GenResult<CanonicalGlyph> {
             Ok(tiny_degenerate_glyph(
-                req.codepoint,
+                cond.codepoint,
                 GlyphProvenance::BrushFallback,
             ))
         }
@@ -784,4 +674,434 @@ fn build_empty_samples_dir_errors_subset_supplements_style_pool_and_style_zh_def
         .output()
         .unwrap();
     assert_eq!(sv_err.status.code(), Some(3));
+}
+
+fn multi_contour_rect_glyph(ch: char, rows: usize, cols: usize, source_id: &str) -> CanonicalGlyph {
+    let mut contours = Vec::with_capacity(rows * cols);
+    let x_step = 840.0 / cols as f64;
+    let y_step = 840.0 / rows as f64;
+    let w = x_step * 0.45;
+    let h = y_step * 0.45;
+    for row in 0..rows {
+        for col in 0..cols {
+            let x0 = 80.0 + col as f64 * x_step;
+            let y0 = 60.0 + row as f64 * y_step;
+            let x1 = x0 + w;
+            let y1 = y0 + h;
+            let segs = vec![
+                CubicSegment::from_line(Point::new(x0, y0), Point::new(x0, y1)),
+                CubicSegment::from_line(Point::new(x0, y1), Point::new(x1, y1)),
+                CubicSegment::from_line(Point::new(x1, y1), Point::new(x1, y0)),
+                CubicSegment::from_line(Point::new(x1, y0), Point::new(x0, y0)),
+            ];
+            contours.push(CubicContour::new(segs));
+        }
+    }
+    CanonicalGlyph::try_new(
+        ch,
+        contours,
+        1000.0,
+        GlyphProvenance::SampleGlyph {
+            source_id: source_id.into(),
+            rank: 0,
+        },
+    )
+    .unwrap()
+}
+
+fn overlong_multi_contour_glyph(ch: char) -> CanonicalGlyph {
+    multi_contour_rect_glyph(ch, 8, 9, "overlong")
+}
+
+#[test]
+fn overlong_sample_preserves_probe_eq_eff_key_and_zero_synth_load_on_cache_hit() {
+    let tmp = tempdir().unwrap();
+    let charset = TargetCharset::standard().unwrap();
+    let work = tmp.path().join("work-overlong");
+    let samples_dir = tmp.path().join("samples-overlong");
+    stage_noto_and_gw(tmp.path(), &work, &charset);
+    let manifest_path = write_samples_manifest(&samples_dir, 0);
+
+    let overlong = overlong_multi_contour_glyph('繁');
+    assert!(
+        !can_fit_glyph_in_budget(
+            &overlong,
+            &CodecConfig::default(),
+            &CompressionConfig::default()
+        ),
+        "test fixture must exceed 256-token budget even after compression"
+    );
+
+    {
+        let mut session =
+            WorkspaceSession::open_writer(&work, WorkspaceOverrides::default()).unwrap();
+        session
+            .init_glyph('繁', GlyphPath::Sample, &charset, "in-overlong", "stage1")
+            .unwrap();
+        session
+            .transition_glyph('繁', GlyphStage::SampleExtracted, None, None, None, None)
+            .unwrap();
+        session
+            .record_accepted_glyph('繁', &overlong, "k-overlong", Some(0.99))
+            .unwrap();
+    }
+
+    let mut args = base_build_args(&work, &tmp.path().join("overlong.ttf"), &manifest_path, None);
+    args.vectorizer = VectorizerChoice::Geometric;
+    args.chars = Some("一,十,口,日,中".into());
+
+    let mut extractor = SampleGlyphExtractor::new(
+        VectorizeConfig {
+            mode: VectorizeMode::Geometric,
+            ..VectorizeConfig::default()
+        },
+        HybridPolicyConfig::default(),
+        StarVectorProvider::Disabled,
+    )
+    .unwrap();
+    let mut transport = MockCodexAdapter::default();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let cs = charset.clone();
+    let (rep1, _) = run_build_with_synthesizer(
+        &args,
+        &mut extractor,
+        &mut transport,
+        "flowvecfont-ref-xl",
+        "m-overlong",
+        || {
+            Ok(Box::new(FakeSynth {
+                calls: calls_cb,
+                hard_chars: BTreeSet::new(),
+                charset: cs,
+            }) as Box<dyn MissingGlyphSynthesizer>)
+        },
+    )
+    .unwrap();
+    assert_eq!(rep1.generated_count, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Run 2 with the exact same overlong sample in workspace: probe_key MUST equal eff_key
+    // so the synthesizer factory is NEVER invoked.
+    let (rep2, _) = run_build_with_synthesizer(
+        &args,
+        &mut extractor,
+        &mut transport,
+        "flowvecfont-ref-xl",
+        "m-overlong",
+        || panic!("probe_key drifted from eff_key with overlong sample in workspace"),
+    )
+    .unwrap();
+    assert_eq!(rep2.generated_count, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn duplicate_primary_manifest_warns_non_fatally_and_preserves_first_primary() {
+    let tmp = tempdir().unwrap();
+    let charset = TargetCharset::standard().unwrap();
+    let work = tmp.path().join("work-dup");
+    let samples_dir = tmp.path().join("samples-dup");
+    let report_dir = tmp.path().join("reports-dup");
+    stage_noto_and_gw(tmp.path(), &work, &charset);
+
+    fs::create_dir_all(&samples_dir).unwrap();
+    write_sample_bmp(&samples_dir.join("yi1.bmp"), true, 0);
+    write_sample_bmp(&samples_dir.join("yi2.bmp"), true, 2);
+    write_sample_bmp(&samples_dir.join("shi.bmp"), true, 0);
+    write_sample_bmp(&samples_dir.join("kou.bmp"), true, 0);
+    write_sample_bmp(&samples_dir.join("ri.bmp"), true, 0);
+
+    let manifest = SampleManifest {
+        samples: vec![
+            RawManifestEntry {
+                source_id: Some("yi-first".into()),
+                path: "yi1.bmp".into(),
+                character: Some("一".into()),
+                primary: true,
+            },
+            RawManifestEntry {
+                source_id: Some("yi-second".into()),
+                path: "yi2.bmp".into(),
+                character: Some("一".into()),
+                primary: true,
+            },
+            RawManifestEntry {
+                source_id: Some("shi".into()),
+                path: "shi.bmp".into(),
+                character: Some("十".into()),
+                primary: true,
+            },
+            RawManifestEntry {
+                source_id: Some("kou".into()),
+                path: "kou.bmp".into(),
+                character: Some("口".into()),
+                primary: true,
+            },
+            RawManifestEntry {
+                source_id: Some("ri".into()),
+                path: "ri.bmp".into(),
+                character: Some("日".into()),
+                primary: true,
+            },
+        ],
+    };
+    let manifest_path = samples_dir.join("dup.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    let mut args = base_build_args(
+        &work,
+        &tmp.path().join("dup.ttf"),
+        &manifest_path,
+        Some(&report_dir),
+    );
+    args.vectorizer = VectorizerChoice::Geometric;
+    args.chars = Some("一,十,口,日,中".into());
+
+    let mut extractor = SampleGlyphExtractor::new(
+        VectorizeConfig {
+            mode: VectorizeMode::Geometric,
+            ..VectorizeConfig::default()
+        },
+        HybridPolicyConfig::default(),
+        StarVectorProvider::Disabled,
+    )
+    .unwrap();
+    let mut transport = MockCodexAdapter::default();
+
+    let (rep, code) = run_build_with_synthesizer(
+        &args,
+        &mut extractor,
+        &mut transport,
+        "flowvecfont-ref-xl",
+        "m-dup",
+        || {
+            Ok(Box::new(FakeSynth {
+                calls: Arc::new(AtomicUsize::new(0)),
+                hard_chars: BTreeSet::new(),
+                charset: charset.clone(),
+            }) as Box<dyn MissingGlyphSynthesizer>)
+        },
+    )
+    .unwrap();
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(rep.sample_count, 4);
+    let yi_warnings = rep
+        .sample_warnings
+        .iter()
+        .find(|w| w.codepoint == "U+4E00")
+        .expect("DuplicatePrimary warning must be surfaced for U+4E00");
+    assert!(
+        yi_warnings
+            .warnings
+            .iter()
+            .any(|m| m.to_ascii_lowercase().contains("primary")),
+        "unexpected warnings: {:?}",
+        yi_warnings.warnings
+    );
+
+    let session = WorkspaceSession::open_readonly(&work).unwrap();
+    let yi_glyph = session.load_cached_glyph('一').unwrap().unwrap();
+    match yi_glyph.provenance() {
+        GlyphProvenance::SampleGlyph { source_id, .. } => assert_eq!(source_id, "yi-first"),
+        other => panic!("expected SampleGlyph yi-first, got {other:?}"),
+    }
+}
+
+#[test]
+fn auto_discovered_promoted_512_vae_screens_preflight_at_512_and_avoids_reload_on_cache_hit() {
+    use std::collections::BTreeMap;
+    use llmfont_cli::{AssetRecord, EXTENDED_VAE_ASSET_PREFIX};
+    use llmfont_gen::{PROMOTION_PROMOTED, PROMOTION_STATUS_KEY};
+    use llmfont_mlx::{write_safetensors_atomic, DType, SafetensorsTensorWrite};
+
+    struct FakeSynth512 {
+        calls: Arc<AtomicUsize>,
+        charset: TargetCharset,
+    }
+    impl MissingGlyphSynthesizer for FakeSynth512 {
+        fn model_name(&self) -> &'static str {
+            "flowvecfont-ref-xl"
+        }
+        fn active_max_len(&self) -> usize {
+            512
+        }
+        fn synthesize(
+            &mut self,
+            cond: &ResolvedConditioning,
+            _session: &ConditioningSession<'_>,
+            _params: &SynthesisParams,
+        ) -> GenResult<SynthesisOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let prov = GlyphProvenance::Generated {
+                model: "flowvecfont-ref-xl".into(),
+                refs: vec![],
+                repair_round: 0,
+            };
+            Ok(SynthesisOutcome {
+                glyph: rect_glyph(cond.codepoint, &self.charset, prov, 1000.0),
+                used_stage3_fallback: false,
+                used_japan_fallback: cond.used_japan_fallback,
+                style_refs: cond.style_refs.clone(),
+                content_refs: cond.content_refs.clone(),
+            })
+        }
+        fn execute_repair(
+            &mut self,
+            cond: &ResolvedConditioning,
+            _session: &ConditioningSession<'_>,
+            _params: &SynthesisParams,
+            _directive: &RepairDirective,
+        ) -> GenResult<CanonicalGlyph> {
+            Ok(tiny_degenerate_glyph(
+                cond.codepoint,
+                GlyphProvenance::BrushFallback,
+            ))
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let charset = TargetCharset::standard().unwrap();
+    let work = tmp.path().join("work-ext-512");
+    stage_noto_and_gw(tmp.path(), &work, &charset);
+
+    // 7x8 = 56 disjoint rects -> >256 tokens (rejected at 256) and <=512 tokens (accepted at 512).
+    let med_long = multi_contour_rect_glyph('日', 7, 8, "med-long-512");
+    let codec_256 = CodecConfig::default();
+    let codec_512 = CodecConfig {
+        max_len: 512,
+        ..CodecConfig::default()
+    };
+    let comp = CompressionConfig::default();
+    assert!(
+        !can_fit_glyph_in_budget(&med_long, &codec_256, &comp),
+        "fixture must exceed 256-token budget"
+    );
+    assert!(
+        can_fit_glyph_in_budget(&med_long, &codec_512, &comp),
+        "fixture must fit within 512-token budget"
+    );
+
+    // Register a promoted 512 extended VAE in workspace SQLite (simulating `finetune-vae --promote`).
+    let vae_path = tmp.path().join("vae-ext-512.safetensors");
+    let weight_bytes: Vec<u8> = [1.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut meta = BTreeMap::new();
+    meta.insert("max_len".into(), "512".into());
+    meta.insert(PROMOTION_STATUS_KEY.into(), PROMOTION_PROMOTED.into());
+    write_safetensors_atomic(
+        &vae_path,
+        &[SafetensorsTensorWrite {
+            name: "w",
+            dtype: DType::Float32,
+            shape: &[1],
+            bytes: &weight_bytes,
+        }],
+        &meta,
+    )
+    .unwrap();
+
+    {
+        let mut session =
+            WorkspaceSession::open_writer(&work, WorkspaceOverrides::default()).unwrap();
+        session
+            .record_asset(&AssetRecord {
+                asset_id: format!("{EXTENDED_VAE_ASSET_PREFIX}512"),
+                kind: "model_fvf_vae_ext_promoted".into(),
+                path: vae_path.to_string_lossy().into_owned(),
+                sha256: "f".repeat(64),
+                version: Some("max_len=512".into()),
+                license: Some("MIT/Apache-2.0".into()),
+                metadata_json: None,
+            })
+            .unwrap();
+
+        // Exactly 3 short samples + 1 sample in (256..=512]: screening at 256 leaves only 3
+        // usable refs (<4) and fails preflight prematurely; screening at 512 yields all 4.
+        for ch in ['一', '十', '口'] {
+            let g = rect_glyph(
+                ch,
+                &charset,
+                GlyphProvenance::SampleGlyph {
+                    source_id: format!("s-{:04X}", ch as u32),
+                    rank: 0,
+                },
+                1000.0,
+            );
+            session
+                .init_glyph(ch, GlyphPath::Sample, &charset, "in-s", "stage1")
+                .unwrap();
+            session
+                .transition_glyph(ch, GlyphStage::SampleExtracted, None, None, None, None)
+                .unwrap();
+            session
+                .record_accepted_glyph(ch, &g, &format!("k-{:04X}", ch as u32), Some(0.95))
+                .unwrap();
+        }
+        session
+            .init_glyph('日', GlyphPath::Sample, &charset, "in-ri-512", "stage1")
+            .unwrap();
+        session
+            .transition_glyph('日', GlyphStage::SampleExtracted, None, None, None, None)
+            .unwrap();
+        session
+            .record_accepted_glyph('日', &med_long, "k-ri-512", Some(0.95))
+            .unwrap();
+    }
+
+    let args = BuildArgs {
+        samples_manifest: None,
+        samples_dir: None,
+        vectorizer: VectorizerChoice::Geometric,
+        from_stage: Some(BuildStage::Generate),
+        chars: Some("中".into()),
+        extended_vae: None, // MUST auto-discover promoted 512 VAE from SQLite
+        ..base_build_args(&work, &tmp.path().join("ext512.ttf"), Path::new("unused"), None)
+    };
+    let mut extractor = SampleGlyphExtractor::new(
+        VectorizeConfig {
+            mode: VectorizeMode::Geometric,
+            ..VectorizeConfig::default()
+        },
+        HybridPolicyConfig::default(),
+        StarVectorProvider::Disabled,
+    )
+    .unwrap();
+    let mut transport = MockCodexAdapter::default();
+
+    // Run 1: must NOT fail preflight with InsufficientStyleReferences { available: 3, required: 4 }.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let cs = charset.clone();
+    let (rep1, code1) = run_build_with_synthesizer(
+        &args,
+        &mut extractor,
+        &mut transport,
+        "flowvecfont-ref-xl",
+        "m-ext-512",
+        || {
+            Ok(Box::new(FakeSynth512 {
+                calls: calls_cb,
+                charset: cs,
+            }) as Box<dyn MissingGlyphSynthesizer>)
+        },
+    )
+    .unwrap();
+    assert_eq!(code1, ExitCode::Success);
+    assert_eq!(rep1.generated_count, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Run 2: 100% cache hit with promoted 512 VAE auto-discovered -> probe_key == eff_key, 0 loads.
+    let (rep2, code2) = run_build_with_synthesizer(
+        &args,
+        &mut extractor,
+        &mut transport,
+        "flowvecfont-ref-xl",
+        "m-ext-512",
+        || panic!("probe_key drifted from eff_key with auto-discovered promoted 512 VAE"),
+    )
+    .unwrap();
+    assert_eq!(code2, ExitCode::Success);
+    assert_eq!(rep2.generated_count, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

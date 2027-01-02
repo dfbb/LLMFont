@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kurbo::{Affine, Point as KPoint, Shape};
+use kurbo::{Affine, Point as KPoint};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::glyph::{
     BBox, CubicContour, CubicSegment, FillRule, Point, RawOutline, CANONICAL_ASCENDER,
-    CANONICAL_UPEM, MIN_CONTOUR_AREA,
+    CANONICAL_UPEM,
 };
+use crate::topology::normalize_contours_for_fill_rule;
 
 const SVG_CLOSURE_TOL: f64 = 1e-3;
 const SVG_MAX_DEPTH: usize = 64;
@@ -269,90 +270,6 @@ struct StyleProps {
 
 fn bboxes_overlap(a: BBox, b: BBox) -> bool {
     a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y
-}
-
-fn normalize_path_winding_for_nonzero(
-    contours: Vec<CubicContour>,
-    fill_rule: FillRule,
-) -> Vec<CubicContour> {
-    struct ContourInfo {
-        contour: CubicContour,
-        area: f64,
-        bez: kurbo::BezPath,
-        bbox: BBox,
-        bbox_area: f64,
-        sample_pt: KPoint,
-    }
-
-    let infos: Vec<ContourInfo> = contours
-        .into_iter()
-        .filter_map(|contour| {
-            let area = contour.signed_area();
-            if !area.is_finite() || area.abs() <= MIN_CONTOUR_AREA {
-                return None;
-            }
-            let bbox = contour.bbox()?;
-            let seg = contour
-                .segments
-                .iter()
-                .find(|s| s.p0.distance(s.p3) > 1e-6)
-                .or_else(|| contour.segments.first())?;
-            let sample_pt = seg.eval(0.5).to_kurbo();
-            let bez = contour.to_bez_path();
-            Some(ContourInfo {
-                contour,
-                area,
-                bez,
-                bbox,
-                bbox_area: bbox.width().max(0.0) * bbox.height().max(0.0),
-                sample_pt,
-            })
-        })
-        .collect();
-
-    let mut out = Vec::with_capacity(infos.len());
-    for (i, info) in infos.iter().enumerate() {
-        let mut even_odd_depth = 0usize;
-        let mut other_winding = 0i32;
-        for (j, other) in infos.iter().enumerate() {
-            if i == j || other.bbox_area <= info.bbox_area {
-                continue;
-            }
-            let p = info.sample_pt;
-            if p.x < other.bbox.min_x - 1e-9
-                || p.x > other.bbox.max_x + 1e-9
-                || p.y < other.bbox.min_y - 1e-9
-                || p.y > other.bbox.max_y + 1e-9
-            {
-                continue;
-            }
-            let w = other.bez.winding(p);
-            match fill_rule {
-                FillRule::EvenOdd => {
-                    if (w & 1) != 0 {
-                        even_odd_depth += 1;
-                    }
-                }
-                FillRule::NonZero => {
-                    other_winding += w;
-                }
-            }
-        }
-        let is_hole = match fill_rule {
-            FillRule::EvenOdd => (even_odd_depth % 2) == 1,
-            FillRule::NonZero => {
-                other_winding != 0
-                    && ((info.area > 0.0 && other_winding < 0)
-                        || (info.area < 0.0 && other_winding > 0))
-            }
-        };
-        let mut c = info.contour.clone();
-        if (is_hole && info.area < 0.0) || (!is_hole && info.area > 0.0) {
-            c.reverse();
-        }
-        out.push(c);
-    }
-    out
 }
 
 struct XmlSubsetParser<'a> {
@@ -651,7 +568,7 @@ impl<'a> XmlSubsetParser<'a> {
                                 }
                             }
                             SvgParseMode::Generative => {
-                                parsed = normalize_path_winding_for_nonzero(parsed, rule);
+                                parsed = normalize_contours_for_fill_rule(parsed, rule);
                                 state.fill_rule = Some(FillRule::NonZero);
                             }
                         }

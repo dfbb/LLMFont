@@ -74,6 +74,7 @@ fn style_reference_retrieval_is_deterministic_excludes_target_and_rejects_shorta
             codepoint: ch,
             glyph: sample_glyph(ch),
             skeleton: extract_skeleton(&index, ch, GlyphStandard::Gb, limits).unwrap(),
+            artifact_hash: None,
         })
         .collect();
 

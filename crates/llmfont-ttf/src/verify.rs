@@ -3,32 +3,29 @@ use std::fs;
 use std::path::Path;
 
 use font_types::{GlyphId, Tag, Version16Dot16};
-use kurbo::{ParamCurve, ParamCurveNearest};
 use llmfont_core::{
     rasterize_contours, BBox, CanonicalGlyph, CubicContour, FillRule, GlyphProvenance,
     RasterOptions, TargetCharset, CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM,
 };
-use llmfont_pathops::{try_find_self_intersections, DEFAULT_MIN_CONTOUR_AREA};
 use read_fonts::tables::cmap::CmapSubtable;
-use read_fonts::tables::glyf::{Glyph as RfGlyph, SimpleGlyph as RfSimpleGlyph};
 use read_fonts::tables::compute_checksum;
+use read_fonts::tables::glyf::{Glyph as RfGlyph, SimpleGlyph as RfSimpleGlyph};
 use read_fonts::{FontRef, TableProvider};
 use serde::{Deserialize, Serialize};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::MetadataProvider;
 
-use crate::cu2qu::{decode_quad_contour_to_cubic, QuadPoint};
 use crate::error::{TtfError, TtfResult};
+use crate::quantized_outline::{
+    decode_quad_contour_to_cubic, QuadContour, QuadGlyph, QuadPoint, QuantizedOutlinePolicy,
+};
 
 const REQUIRED_TABLES: [&[u8; 4]; 10] = [
     b"head", b"hhea", b"maxp", b"OS/2", b"hmtx", b"loca", b"glyf", b"cmap", b"name", b"post",
 ];
 const HEAD_CHECKSUM_MAGIC: u32 = 0xB1B0_AFBA;
 const HEAD_MAGIC: u32 = 0x5F0F_3CF5;
-const ERROR_SUBDIV_MAX_DEPTH: u32 = 14;
-/// Quantization slack added on top of `cu2qu_max_error` when verifying `i16`-rounded `.ttf` outlines.
-pub(crate) const READBACK_CU2QU_SLACK: f64 = 1.5;
 
 /// Expected invariants checked during mandatory binary `.ttf` read-back verification.
 #[derive(Debug, Clone)]
@@ -43,6 +40,12 @@ pub struct ReadbackExpectations {
     pub sample_iou_threshold: f64,
     pub sample_raster_size: u32,
     pub check_winding_and_intersections: bool,
+    /// Optional pre-proven quadratic outlines produced in-process by `convert_glyph_to_quad`.
+    /// When `Some`, read-back verifies exact SFNT `glyf` point-for-point equality against these
+    /// proven outlines (plus table checksums, `cmap`, `hmtx`, `skrifa`, and Sample Glyph IoU)
+    /// without re-running sweep-line self-intersection, winding, and Hausdorff checks.
+    /// External `.ttf` callers leave this `None` for full `QuantizedOutlinePolicy` verification.
+    pub proven_quads: Option<HashMap<char, QuadGlyph>>,
 }
 
 impl Default for ReadbackExpectations {
@@ -58,6 +61,7 @@ impl Default for ReadbackExpectations {
             sample_iou_threshold: 0.95,
             sample_raster_size: 128,
             check_winding_and_intersections: true,
+            proven_quads: None,
         }
     }
 }
@@ -510,84 +514,94 @@ fn verify_glyph_chunk(
             )));
         };
 
-        let decoded = decode_rf_simple_glyph(&sg, ch)?;
-        let orig_sig = significant_contours(orig.contours());
-        let decoded_sig_count = decoded
-            .iter()
-            .filter(|c| is_significant_contour(c))
-            .count();
-        let (compare_orig, expected_count) = if orig_sig.is_empty() {
-            (orig.contours(), orig.contours().len())
-        } else {
-            (orig_sig.as_slice(), orig_sig.len())
-        };
-        let contour_count_changed = if orig_sig.is_empty() {
-            decoded.len() != expected_count
-        } else {
-            decoded_sig_count != expected_count
-        };
-        verify_counter_and_outer_retention(compare_orig, &decoded, ch)?;
-
-        if ctx.expectations.check_winding_and_intersections {
-            verify_winding_and_intersections(&decoded, ch)?;
-        }
-
         let is_sample = ctx.expected_sample_set.map_or_else(
             || matches!(orig.provenance(), GlyphProvenance::SampleGlyph { .. }),
             |set| set.contains(&ch),
         );
-        if ctx.expectations.check_winding_and_intersections || is_sample || contour_count_changed {
-            let err =
-                contour_set_max_error(compare_orig, &decoded, ctx.expectations.max_cu2qu_error);
-            stats.worst_cu2qu_err = stats.worst_cu2qu_err.max(err);
-            if err > ctx.expectations.max_cu2qu_error {
-                return Err(TtfError::Verification(format!(
-                    "cu2qu error {err:.3} exceeds bound {:.3} for U+{:04X}",
-                    ctx.expectations.max_cu2qu_error, ch as u32
-                )));
-            }
-        }
 
-        if is_sample {
-            // Confirm skrifa draws the exact glyph cleanly alongside raw read-fonts verification.
-            let sk_gid = ctx.sk_font.charmap().map(ch).ok_or_else(|| {
+        let decoded_for_sample = if let Some(ref proven_map) = ctx.expectations.proven_quads {
+            let expected_qg = proven_map.get(&ch).ok_or_else(|| {
                 TtfError::Verification(format!(
-                    "skrifa charmap missing Sample Glyph U+{:04X}",
+                    "missing proven QuadGlyph for U+{:04X}",
                     ch as u32
                 ))
             })?;
-            let mut pen = NoopPen::default();
-            if let Some(sk_glyph) = ctx.sk_font.outline_glyphs().get(sk_gid) {
-                sk_glyph
-                    .draw(
-                        DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                        &mut pen,
-                    )
-                    .map_err(|e| {
-                        TtfError::Verification(format!(
-                            "skrifa draw failed for U+{:04X}: {e}",
-                            ch as u32
-                        ))
-                    })?;
-            }
-            if pen.segments == 0 {
+            let actual_contours = read_rf_simple_glyph_contours(&sg, ch)?;
+            if actual_contours.len() != expected_qg.contours.len() {
                 return Err(TtfError::Verification(format!(
-                    "skrifa drew zero segments for Sample Glyph U+{:04X}",
+                    "SFNT glyf contour count mismatch for U+{:04X}: ttf={}, proven={}",
+                    ch as u32,
+                    actual_contours.len(),
+                    expected_qg.contours.len()
+                )));
+            }
+            if actual_contours != expected_qg.contours {
+                return Err(TtfError::Verification(format!(
+                    "SFNT glyf point mismatch for U+{:04X} against proven QuadGlyph",
                     ch as u32
                 )));
             }
-
-            let orig_bm = rasterize_contours(orig.contours(), FillRule::NonZero, &opts)?;
-            let ttf_bm = rasterize_contours(&decoded, FillRule::NonZero, &opts)?;
-            let iou = orig_bm.iou(&ttf_bm, 128)?;
-            stats.verified_samples += 1;
-            stats.min_sample_iou = Some(stats.min_sample_iou.map_or(iou, |prev| prev.min(iou)));
-            if iou < ctx.expectations.sample_iou_threshold {
+            stats.worst_cu2qu_err = stats.worst_cu2qu_err.max(expected_qg.max_error);
+            if expected_qg.max_error > ctx.expectations.max_cu2qu_error {
                 return Err(TtfError::Verification(format!(
-                    "Sample Glyph U+{:04X} retention IoU {iou:.4} < threshold {:.4}",
-                    ch as u32, ctx.expectations.sample_iou_threshold
+                    "cu2qu error {:.3} exceeds bound {:.3} for U+{:04X}",
+                    expected_qg.max_error, ctx.expectations.max_cu2qu_error, ch as u32
                 )));
             }
+            if is_sample {
+                let mut decoded = Vec::with_capacity(actual_contours.len());
+                for c in &actual_contours {
+                    decoded.extend(decode_quad_contour_to_cubic(&c.points)?);
+                }
+                Some(decoded)
+            } else {
+                None
+            }
+        } else {
+            let decoded = decode_rf_simple_glyph(&sg, ch)?;
+            let orig_sig = QuantizedOutlinePolicy::significant_contours(orig.contours());
+            let decoded_sig_count = decoded
+                .iter()
+                .filter(|c| QuantizedOutlinePolicy::is_significant_contour(c))
+                .count();
+            let (compare_orig, expected_count) = if orig_sig.is_empty() {
+                (orig.contours(), orig.contours().len())
+            } else {
+                (orig_sig.as_slice(), orig_sig.len())
+            };
+            let contour_count_changed = if orig_sig.is_empty() {
+                decoded.len() != expected_count
+            } else {
+                decoded_sig_count != expected_count
+            };
+            QuantizedOutlinePolicy::verify_counter_and_outer_retention(compare_orig, &decoded, ch)?;
+
+            if ctx.expectations.check_winding_and_intersections {
+                QuantizedOutlinePolicy::verify_winding_and_intersections(&decoded, ch)?;
+            }
+
+            if ctx.expectations.check_winding_and_intersections || is_sample || contour_count_changed
+            {
+                let err = QuantizedOutlinePolicy::contour_set_max_error(
+                    compare_orig,
+                    &decoded,
+                    ctx.expectations.max_cu2qu_error,
+                );
+                stats.worst_cu2qu_err = stats.worst_cu2qu_err.max(err);
+                if err > ctx.expectations.max_cu2qu_error {
+                    return Err(TtfError::Verification(format!(
+                        "cu2qu error {err:.3} exceeds bound {:.3} for U+{:04X}",
+                        ctx.expectations.max_cu2qu_error, ch as u32
+                    )));
+                }
+            }
+            is_sample.then_some(decoded)
+        };
+
+        if let Some(decoded) = decoded_for_sample {
+            let iou = verify_sample_glyph_render(ctx, orig, &decoded, &opts)?;
+            stats.verified_samples += 1;
+            stats.min_sample_iou = Some(stats.min_sample_iou.map_or(iou, |prev| prev.min(iou)));
         }
     }
 
@@ -844,7 +858,54 @@ fn verify_simple_glyph_bounds(
     Ok((pts.len() as u16, n_contours as u16))
 }
 
-fn decode_rf_simple_glyph(sg: &RfSimpleGlyph<'_>, ch: char) -> TtfResult<Vec<CubicContour>> {
+fn verify_sample_glyph_render(
+    ctx: &PerGlyphVerifyCtx<'_>,
+    orig: &CanonicalGlyph,
+    decoded: &[CubicContour],
+    opts: &RasterOptions,
+) -> TtfResult<f64> {
+    let ch = orig.codepoint();
+    // Confirm skrifa draws the exact glyph cleanly alongside raw read-fonts verification.
+    let sk_gid = ctx.sk_font.charmap().map(ch).ok_or_else(|| {
+        TtfError::Verification(format!(
+            "skrifa charmap missing Sample Glyph U+{:04X}",
+            ch as u32
+        ))
+    })?;
+    let mut pen = NoopPen::default();
+    if let Some(sk_glyph) = ctx.sk_font.outline_glyphs().get(sk_gid) {
+        sk_glyph
+            .draw(
+                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                &mut pen,
+            )
+            .map_err(|e| {
+                TtfError::Verification(format!("skrifa draw failed for U+{:04X}: {e}", ch as u32))
+            })?;
+    }
+    if pen.segments == 0 {
+        return Err(TtfError::Verification(format!(
+            "skrifa drew zero segments for Sample Glyph U+{:04X}",
+            ch as u32
+        )));
+    }
+
+    let orig_bm = rasterize_contours(orig.contours(), FillRule::NonZero, opts)?;
+    let ttf_bm = rasterize_contours(decoded, FillRule::NonZero, opts)?;
+    let iou = orig_bm.iou(&ttf_bm, 128)?;
+    if iou < ctx.expectations.sample_iou_threshold {
+        return Err(TtfError::Verification(format!(
+            "Sample Glyph U+{:04X} retention IoU {iou:.4} < threshold {:.4}",
+            ch as u32, ctx.expectations.sample_iou_threshold
+        )));
+    }
+    Ok(iou)
+}
+
+fn read_rf_simple_glyph_contours(
+    sg: &RfSimpleGlyph<'_>,
+    ch: char,
+) -> TtfResult<Vec<QuadContour>> {
     let end_pts: Vec<usize> = sg
         .end_pts_of_contours()
         .iter()
@@ -867,266 +928,28 @@ fn decode_rf_simple_glyph(sg: &RfSimpleGlyph<'_>, ch: char) -> TtfResult<Vec<Cub
                 ch as u32
             )));
         }
-        let decoded = decode_quad_contour_to_cubic(&all_pts[start..=end])?;
-        contours.extend(decoded);
+        contours.push(QuadContour {
+            points: all_pts[start..=end].to_vec(),
+        });
         start = end + 1;
+    }
+    if start != all_pts.len() {
+        return Err(TtfError::Verification(format!(
+            "trailing unindexed glyph point(s) for U+{:04X}: consumed={start}, total={}",
+            ch as u32,
+            all_pts.len()
+        )));
     }
     Ok(contours)
 }
 
-/// A contour whose minor bounding-box dimension is `< 1.0 UPM` cannot reliably
-/// enclose positive area on the integer `i16` TrueType grid without collapsing.
-pub(crate) fn is_sub_pixel_slit(contour: &CubicContour) -> bool {
-    contour
-        .bbox()
-        .is_some_and(|bb| bb.width() < 1.0 || bb.height() < 1.0)
-}
-
-/// Rotation-invariant check for ultra-thin CW outer needles (`2 * |area| / chord_perimeter < 1.0 UPM`,
-/// e.g. tilted ~11 deg 2-segment slivers like `U+7F62 c[4]`). Never matches CCW inner counters.
-pub(crate) fn is_sub_pixel_outer_needle(contour: &CubicContour) -> bool {
-    let signed_area = contour.signed_area();
-    if signed_area >= 0.0 {
-        return false;
+fn decode_rf_simple_glyph(sg: &RfSimpleGlyph<'_>, ch: char) -> TtfResult<Vec<CubicContour>> {
+    let raw = read_rf_simple_glyph_contours(sg, ch)?;
+    let mut contours = Vec::with_capacity(raw.len());
+    for c in raw {
+        contours.extend(decode_quad_contour_to_cubic(&c.points)?);
     }
-    let chord_perimeter: f64 = contour
-        .segments
-        .iter()
-        .map(|s| s.p0.distance(s.p3))
-        .sum();
-    chord_perimeter > 1e-6 && (2.0 * signed_area.abs() / chord_perimeter) < 1.0
-}
-
-pub(crate) fn is_thin_outer_sliver(contour: &CubicContour) -> bool {
-    contour.signed_area() < 0.0
-        && (contour
-            .bbox()
-            .is_some_and(|bb| bb.width() <= 2.0 || bb.height() <= 2.0)
-            || is_sub_pixel_outer_needle(contour))
-}
-
-fn is_significant_contour(contour: &CubicContour) -> bool {
-    contour.signed_area().abs() >= DEFAULT_MIN_CONTOUR_AREA
-        && !is_sub_pixel_slit(contour)
-        && !is_sub_pixel_outer_needle(contour)
-}
-
-pub(crate) fn significant_contours(contours: &[CubicContour]) -> Vec<CubicContour> {
-    contours
-        .iter()
-        .filter(|c| is_significant_contour(c))
-        .cloned()
-        .collect()
-}
-
-pub(crate) fn verify_counter_and_outer_retention(
-    orig: &[CubicContour],
-    decoded: &[CubicContour],
-    ch: char,
-) -> TtfResult<()> {
-    let orig_has_sig = orig.iter().any(is_significant_contour);
-    let min_area = if orig_has_sig {
-        DEFAULT_MIN_CONTOUR_AREA
-    } else {
-        1e-6
-    };
-    let is_retained_counter = |c: &CubicContour| {
-        c.signed_area() >= min_area && (!orig_has_sig || !is_sub_pixel_slit(c))
-    };
-    let orig_counters = orig.iter().filter(|c| is_retained_counter(c)).count();
-    let decoded_counters = decoded.iter().filter(|c| is_retained_counter(c)).count();
-    if decoded_counters < orig_counters {
-        return Err(TtfError::Verification(format!(
-            "counter contour loss for U+{:04X}: ttf={decoded_counters}, orig={orig_counters} (decoded_total={}, orig_total={})",
-            ch as u32,
-            decoded.len(),
-            orig.len()
-        )));
-    }
-    let orig_outers = orig.iter().filter(|c| c.signed_area() <= -min_area).count();
-    let decoded_outers = decoded
-        .iter()
-        .filter(|c| c.signed_area() <= -min_area)
-        .count();
-    if orig_outers > 0 && decoded_outers == 0 {
-        return Err(TtfError::Verification(format!(
-            "outer contour loss for U+{:04X}: ttf=0, orig={orig_outers}",
-            ch as u32
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn verify_winding_and_intersections(contours: &[CubicContour], ch: char) -> TtfResult<()> {
-    let hits = try_find_self_intersections(contours)?;
-    if !hits.is_empty() {
-        return Err(TtfError::Verification(format!(
-            "glyph U+{:04X} has {} self-intersection(s) after cu2qu/int16 quantization",
-            ch as u32,
-            hits.len()
-        )));
-    }
-    // Verify outer CW (< 0) / inner CCW (> 0) nesting parity using bounding-point ray casting.
-    for (i, ci) in contours.iter().enumerate() {
-        let area = ci.signed_area();
-        if area.abs() <= 1e-6 {
-            return Err(TtfError::Verification(format!(
-                "glyph U+{:04X} contour {i} collapsed to zero area after int16 quantization",
-                ch as u32
-            )));
-        }
-        let sample_count = 3.min(ci.segments.len());
-        let mut depth_votes = Vec::with_capacity(sample_count);
-        for s_idx in 0..sample_count {
-            let seg = &ci.segments[(s_idx * ci.segments.len()) / sample_count];
-            let p = seg.eval(0.5);
-            let mut d = 0usize;
-            for (j, cj) in contours.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                if point_in_contour_approx(p.x, p.y + 1.37e-4, cj) {
-                    d += 1;
-                }
-            }
-            depth_votes.push(d);
-        }
-        depth_votes.sort_unstable();
-        let depth = depth_votes[depth_votes.len() / 2];
-        let expect_cw = depth.is_multiple_of(2);
-        if (expect_cw && area > 0.0) || (!expect_cw && area < 0.0) {
-            return Err(TtfError::Verification(format!(
-                "glyph U+{:04X} contour {i} has wrong winding at nesting depth {depth} (area={area:.2})",
-                ch as u32
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn point_in_contour_approx(px: f64, py: f64, contour: &CubicContour) -> bool {
-    let mut inside = false;
-    for seg in &contour.segments {
-        let c = seg.to_kurbo();
-        let steps = 16;
-        let mut prev = c.eval(0.0);
-        for s in 1..=steps {
-            let cur = c.eval(s as f64 / steps as f64);
-            let cond = (prev.y > py) != (cur.y > py);
-            if cond {
-                let x_int = prev.x + (py - prev.y) * (cur.x - prev.x) / (cur.y - prev.y);
-                if px < x_int {
-                    inside = !inside;
-                }
-            }
-            prev = cur;
-        }
-    }
-    inside
-}
-
-pub(crate) fn contour_set_max_error(orig: &[CubicContour], decoded: &[CubicContour], tol: f64) -> f64 {
-    let orig_curves: Vec<kurbo::CubicBez> = orig
-        .iter()
-        .flat_map(|c| c.segments.iter().map(|s| s.to_kurbo()))
-        .collect();
-    let dec_curves: Vec<kurbo::CubicBez> = decoded
-        .iter()
-        .flat_map(|c| c.segments.iter().map(|s| s.to_kurbo()))
-        .collect();
-    if orig_curves.is_empty() || dec_curves.is_empty() {
-        return 0.0;
-    }
-    let directed = |from: &[kurbo::CubicBez], to: &[kurbo::CubicBez]| -> f64 {
-        let mut worst = 0.0_f64;
-        for &seg in from {
-            let ub = segment_to_set_upper_bound(seg, to, tol);
-            worst = worst.max(ub);
-            if worst > tol {
-                return worst;
-            }
-        }
-        worst
-    };
-    directed(&dec_curves, &orig_curves).max(directed(&orig_curves, &dec_curves))
-}
-
-fn segment_to_set_upper_bound(seg: kurbo::CubicBez, targets: &[kurbo::CubicBez], tol: f64) -> f64 {
-    let mut stack = vec![(seg, 0u32)];
-    let mut worst = 0.0_f64;
-    while let Some((cur, depth)) = stack.pop() {
-        // 1. Check if `cur` is bounded within `tol` by a single target subsegment via convex hull.
-        let mut best_hull = f64::INFINITY;
-        for &target in targets {
-            let u0 = target.nearest(cur.p0, 1e-7).t.clamp(0.0, 1.0);
-            let u1 = target.nearest(cur.p3, 1e-7).t.clamp(0.0, 1.0);
-            let sub_t = if u0 <= u1 {
-                target.subsegment(u0..u1)
-            } else {
-                let r = target.subsegment(u1..u0);
-                kurbo::CubicBez::new(r.p3, r.p2, r.p1, r.p0)
-            };
-            let h = cur
-                .p0
-                .distance(sub_t.p0)
-                .max(cur.p1.distance(sub_t.p1))
-                .max(cur.p2.distance(sub_t.p2))
-                .max(cur.p3.distance(sub_t.p3));
-            best_hull = best_hull.min(h);
-            if best_hull <= tol {
-                break;
-            }
-        }
-        if best_hull <= tol {
-            worst = worst.max(best_hull);
-            continue;
-        }
-
-        // 2. Triangle-inequality hull bound around midpoint: sup <= dist(mid, targets) + max_i ||p_i - mid||.
-        let mid = cur.eval(0.5);
-        let d_mid = min_dist_to_set_exact(mid, targets);
-        let radius = cur
-            .p0
-            .distance(mid)
-            .max(cur.p1.distance(mid))
-            .max(cur.p2.distance(mid))
-            .max(cur.p3.distance(mid));
-        let tri_ub = d_mid + radius;
-        if tri_ub <= tol {
-            worst = worst.max(tri_ub);
-            continue;
-        }
-        if d_mid > tol {
-            return d_mid;
-        }
-        if depth >= ERROR_SUBDIV_MAX_DEPTH {
-            return best_hull.min(tri_ub);
-        }
-        let (left, right) = cur.subdivide();
-        stack.push((left, depth + 1));
-        stack.push((right, depth + 1));
-    }
-    worst
-}
-
-fn min_dist_to_set_exact(pt: kurbo::Point, targets: &[kurbo::CubicBez]) -> f64 {
-    let mut best = f64::INFINITY;
-    for target in targets {
-        if best.is_finite() {
-            let min_x = target.p0.x.min(target.p1.x).min(target.p2.x).min(target.p3.x) - best;
-            let max_x = target.p0.x.max(target.p1.x).max(target.p2.x).max(target.p3.x) + best;
-            let min_y = target.p0.y.min(target.p1.y).min(target.p2.y).min(target.p3.y) - best;
-            let max_y = target.p0.y.max(target.p1.y).max(target.p2.y).max(target.p3.y) + best;
-            if pt.x < min_x || pt.x > max_x || pt.y < min_y || pt.y > max_y {
-                continue;
-            }
-        }
-        let d = target.nearest(pt, 1e-9).distance_sq.sqrt();
-        if d < best {
-            best = d;
-        }
-    }
-    best
+    Ok(contours)
 }
 
 #[derive(Default)]

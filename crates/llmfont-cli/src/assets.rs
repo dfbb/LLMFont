@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use llmfont_core::{ReadOnlyFont, TargetCharset};
 use llmfont_kage::GlyphWikiIndex;
 use llmfont_mlx::{
-    compute_asset_fingerprint, compute_asset_hash, compute_file_fingerprint, AssetFingerprint,
-    FileFingerprint, SafetensorsAsset, SafetensorsCache,
+    compute_asset_fingerprint, compute_file_fingerprint, verify_safetensors_asset_fast,
+    AssetFingerprint, FileFingerprint, SafetensorsCache,
 };
 use llmfont_ttf::{NotoBundle, NotoFontSlot, StylePairing};
 use serde::{Deserialize, Serialize};
@@ -356,35 +356,20 @@ pub fn prepare_glyphwiki_index(
     // Perf #1: skip recompiling the 1.2 GB GlyphWiki dump when source + index fingerprints match.
     if index_path.is_file() {
         if let Some(existing) = session.get_asset(GLYPHWIKI_ASSET_ID)? {
-            if let Some(meta) = parse_asset_metadata(existing.metadata_json.as_deref()) {
-                let src_ok = meta
-                    .get("source_dump_fingerprint")
-                    .and_then(|v| serde_json::from_value::<FileFingerprint>(v.clone()).ok())
-                    .is_some_and(|fp| fp == source_dump_fp);
-                let all_ok = meta
-                    .get("all_versions_fingerprint")
-                    .and_then(|v| serde_json::from_value::<Option<FileFingerprint>>(v.clone()).ok())
-                    .is_some_and(|fp| fp == all_versions_fp);
+            if let Some(meta) = parse_asset_meta(existing.metadata_json.as_deref()) {
+                let src_ok = meta.source_dump_fingerprint.as_ref() == Some(&source_dump_fp);
+                let all_ok = meta.all_versions_fingerprint == all_versions_fp;
                 if src_ok
                     && all_ok
                     && existing.path == index_path.to_string_lossy()
-                    && asset_fingerprint_matches(&existing, &index_path)
+                    && asset_fingerprint_matches(meta.fingerprint.as_ref(), &index_path)
                 {
                     return Ok(GlyphWikiPrepareReport {
                         index_path,
                         sha256: existing.sha256,
-                        han_covered: meta
-                            .get("han_covered")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as usize,
-                        indexed_entries: meta
-                            .get("indexed_entries")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as usize,
-                        pinned_versions_found: meta
-                            .get("pinned_versions_found")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as usize,
+                        han_covered: meta.han_covered.unwrap_or(0),
+                        indexed_entries: meta.indexed_entries.unwrap_or(0),
+                        pinned_versions_found: meta.pinned_versions_found.unwrap_or(0),
                     });
                 }
             }
@@ -500,24 +485,27 @@ pub fn prepare_model_assets(
                 reason: format!("missing StarVector directory {}", sv_dir.display()),
             });
         }
-        let sv_fp = compute_asset_fingerprint(sv_dir)?;
         let existing_sv = session.get_asset(STARVECTOR_ASSET_ID)?;
-        let reuse_sv = existing_sv.as_ref().and_then(|rec| {
-            let meta = parse_asset_metadata(rec.metadata_json.as_deref())?;
-            let stored_fp: AssetFingerprint =
-                serde_json::from_value(meta.get("fingerprint")?.clone()).ok()?;
-            if rec.path != sv_dir.to_string_lossy() || stored_fp != sv_fp {
+        let expected_fp = existing_sv.as_ref().and_then(|rec| {
+            if rec.path != sv_dir.to_string_lossy() {
                 return None;
             }
-            let verified = SafetensorsAsset::verify_metadata_only(sv_dir).ok()?;
-            Some((rec.sha256.clone(), verified.shard_count, verified.tensor_count))
+            parse_asset_meta(rec.metadata_json.as_deref())?.fingerprint
         });
-
-        let (sha256, shard_count, tensor_count) = if let Some(cached) = reuse_sv {
-            cached
+        let verified = verify_safetensors_asset_fast(sv_dir, None, expected_fp.as_ref())?;
+        let sha256 = if verified.fast_path_hit {
+            existing_sv
+                .as_ref()
+                .map(|rec| rec.sha256.clone())
+                .ok_or_else(|| CliError::AssetVerification {
+                    asset: STARVECTOR_ASSET_ID.into(),
+                    reason: "StarVector fast-path hit without existing asset record".into(),
+                })?
         } else {
-            let verified = SafetensorsAsset::verify_metadata_only(sv_dir)?;
-            let sha256 = compute_asset_hash(sv_dir)?;
+            let sha256 = verified.sha256.ok_or_else(|| CliError::AssetVerification {
+                asset: STARVECTOR_ASSET_ID.into(),
+                reason: "StarVector verification did not produce a content digest".into(),
+            })?;
             session.record_asset(&AssetRecord {
                 asset_id: STARVECTOR_ASSET_ID.into(),
                 kind: "model_sharded_safetensors".into(),
@@ -526,16 +514,16 @@ pub fn prepare_model_assets(
                 version: Some("8b-im2svg".into()),
                 license: Some("Apache-2.0".into()),
                 metadata_json: Some(serde_json::json!({
-                    "shard_count": verified.shard_count,
-                    "tensor_count": verified.tensor_count,
-                    "fingerprint": sv_fp,
+                    "shard_count": verified.metadata.shard_count,
+                    "tensor_count": verified.metadata.tensor_count,
+                    "fingerprint": verified.fingerprint,
                 }).to_string()),
             })?;
-            (sha256, verified.shard_count, verified.tensor_count)
+            sha256
         };
         report.starvector_sha256 = Some(sha256);
-        report.starvector_shard_count = shard_count;
-        report.starvector_tensor_count = tensor_count;
+        report.starvector_shard_count = verified.metadata.shard_count;
+        report.starvector_tensor_count = verified.metadata.tensor_count;
     }
 
     #[cfg(feature = "fontdiffuser")]
@@ -599,13 +587,15 @@ pub fn verify_and_load_noto_bundle(
             reason: format!("missing staged manifest {}", manifest_path.display()),
         });
     }
-    let meta_val = parse_asset_metadata(rec.metadata_json.as_deref());
-    let manifest_fp_ok = meta_val
+    let noto_meta: Option<NotoAssetMeta> = rec
+        .metadata_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let manifest_fp_ok = noto_meta
         .as_ref()
-        .and_then(|v| v.get("fingerprint"))
-        .and_then(|v| serde_json::from_value::<FileFingerprint>(v.clone()).ok())
+        .and_then(|m| m.fingerprint.as_ref())
         .is_some_and(|expected| {
-            compute_file_fingerprint(&manifest_path).is_ok_and(|actual| actual == expected)
+            compute_file_fingerprint(&manifest_path).is_ok_and(|actual| &actual == expected)
         });
     if !manifest_fp_ok {
         let (_, manifest_sha) = sha256_file_streaming(&manifest_path)?;
@@ -625,10 +615,7 @@ pub fn verify_and_load_noto_bundle(
         })?;
     validate_pin_manifest(&pin_manifest)?;
 
-    let slot_fps: Option<BTreeMap<String, FileFingerprint>> = meta_val
-        .as_ref()
-        .and_then(|v| v.get("slot_fingerprints"))
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let slot_fps = noto_meta.and_then(|m| m.slot_fingerprints);
 
     let noto_dir = manifest_path
         .parent()
@@ -685,19 +672,9 @@ pub fn verify_and_load_noto_bundle(
     Ok(bundle)
 }
 
-#[derive(Deserialize)]
-struct CacheMetaManifest {
-    #[serde(default)]
-    schema_version: u32,
-    source_hash: String,
-    byte_len: u64,
-    tensor_count: usize,
-}
-
 /// Mode-aware offline pre-flight: checks Noto bundle, GlyphWiki index, FlowVecFont, and
 /// (when `require_starvector == true`) StarVector. Missing required asset records always fail.
-/// Unchanged files skip GB-scale full SHA-256 recomputation while still running O(1)
-/// `SafetensorsAsset::verify_metadata_only` and `{sha256}.meta.json` validation.
+/// Delegates `.safetensors` cache/shard fast-path verification strictly to `llmfont-mlx`.
 pub fn verify_offline_preflight_for_mode(
     session: &WorkspaceSession,
     pairing: StylePairing,
@@ -719,7 +696,8 @@ pub fn verify_offline_preflight_for_mode(
             reason: format!("missing GlyphWiki index {}", gw_path.display()),
         });
     }
-    if !asset_fingerprint_matches(&gw_rec, gw_path) {
+    let gw_fp = parse_asset_meta(gw_rec.metadata_json.as_deref()).and_then(|m| m.fingerprint);
+    if !asset_fingerprint_matches(gw_fp.as_ref(), gw_path) {
         let (_, gw_sha) = sha256_file_streaming(gw_path)?;
         if gw_sha != gw_rec.sha256 {
             return Err(CliError::AssetVerification {
@@ -738,61 +716,21 @@ pub fn verify_offline_preflight_for_mode(
         })?;
     let fvf_path = Path::new(&fvf.path);
     let st_cache = SafetensorsCache::new(session.work_dir().join("cache").join("safetensors"));
-    let expected_meta = session
-        .work_dir()
-        .join("cache")
-        .join("safetensors")
-        .join(format!("{}.meta.json", fvf.sha256));
-    if fvf_path.is_file() && expected_meta.is_file() && asset_fingerprint_matches(&fvf, fvf_path) {
-        let raw_meta = fs::read(&expected_meta)?;
-        let manifest: CacheMetaManifest = serde_json::from_slice(&raw_meta).map_err(|e| {
-            CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: format!("invalid cached safetensors metadata: {e}"),
-            }
+    let status = st_cache
+        .verify_cached_fast(&fvf.sha256)
+        .map_err(|e| CliError::AssetVerification {
+            asset: FLOWVECFONT_ASSET_ID.into(),
+            reason: e.to_string(),
         })?;
-        let file_len = fs::metadata(fvf_path)?.len();
-        if manifest.schema_version != 2
-            || manifest.source_hash != fvf.sha256
-            || manifest.byte_len != file_len
-        {
-            return Err(CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: "cached safetensors metadata mismatch".into(),
-            });
-        }
-        let verified = SafetensorsAsset::verify_metadata_only(fvf_path).map_err(|e| {
-            CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: e.to_string(),
-            }
-        })?;
-        if verified.tensor_count != manifest.tensor_count {
-            return Err(CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: format!(
-                    "cached safetensors tensor_count mismatch (expected {}, got {})",
-                    manifest.tensor_count, verified.tensor_count
-                ),
-            });
-        }
-    } else {
-        let status = st_cache.verify_cached(&fvf.sha256).map_err(|e| {
-            CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: e.to_string(),
-            }
-        })?;
-        if status.path != fvf_path {
-            return Err(CliError::AssetVerification {
-                asset: FLOWVECFONT_ASSET_ID.into(),
-                reason: format!(
-                    "cached safetensors path mismatch (expected {}, got {})",
-                    fvf.path,
-                    status.path.display()
-                ),
-            });
-        }
+    if status.path != fvf_path {
+        return Err(CliError::AssetVerification {
+            asset: FLOWVECFONT_ASSET_ID.into(),
+            reason: format!(
+                "cached safetensors path mismatch (expected {}, got {})",
+                fvf.path,
+                status.path.display()
+            ),
+        });
     }
 
     if require_starvector {
@@ -803,41 +741,51 @@ pub fn verify_offline_preflight_for_mode(
                 reason: "StarVector-8B has not been prepared; run `llmfont prepare --starvector-dir <dir>` or use `--vectorizer geometric`".into(),
             })?;
         let p = Path::new(&sv.path);
-        if asset_fingerprint_matches(&sv, p) {
-            SafetensorsAsset::verify_metadata_only(p).map_err(|e| CliError::AssetVerification {
+        let stored_fp = parse_asset_meta(sv.metadata_json.as_deref()).and_then(|m| m.fingerprint);
+        verify_safetensors_asset_fast(p, Some(&sv.sha256), stored_fp.as_ref()).map_err(|e| {
+            CliError::AssetVerification {
                 asset: STARVECTOR_ASSET_ID.into(),
                 reason: e.to_string(),
-            })?;
-        } else {
-            SafetensorsAsset::verify_metadata_only(p).map_err(|e| CliError::AssetVerification {
-                asset: STARVECTOR_ASSET_ID.into(),
-                reason: e.to_string(),
-            })?;
-            let actual = compute_asset_hash(p)?;
-            if actual != sv.sha256 {
-                return Err(CliError::AssetVerification {
-                    asset: STARVECTOR_ASSET_ID.into(),
-                    reason: "StarVector multi-shard SHA-256 mismatch".into(),
-                });
             }
-        }
+        })?;
     }
 
     Ok(())
 }
 
-fn parse_asset_metadata(raw: Option<&str>) -> Option<serde_json::Value> {
+#[derive(Debug, Default, Deserialize)]
+struct NotoAssetMeta {
+    #[serde(default)]
+    fingerprint: Option<FileFingerprint>,
+    #[serde(default)]
+    slot_fingerprints: Option<BTreeMap<String, FileFingerprint>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StoredAssetMeta {
+    #[serde(default)]
+    fingerprint: Option<AssetFingerprint>,
+    #[serde(default)]
+    source_dump_fingerprint: Option<FileFingerprint>,
+    #[serde(default)]
+    all_versions_fingerprint: Option<FileFingerprint>,
+    #[serde(default)]
+    han_covered: Option<usize>,
+    #[serde(default)]
+    indexed_entries: Option<usize>,
+    #[serde(default)]
+    pinned_versions_found: Option<usize>,
+}
+
+fn parse_asset_meta(raw: Option<&str>) -> Option<StoredAssetMeta> {
     raw.and_then(|s| serde_json::from_str(s).ok())
 }
 
-fn asset_fingerprint_matches(rec: &AssetRecord, path: &Path) -> bool {
-    let Some(expected) = parse_asset_metadata(rec.metadata_json.as_deref())
-        .and_then(|v| v.get("fingerprint").cloned())
-        .and_then(|v| serde_json::from_value::<AssetFingerprint>(v).ok())
-    else {
+fn asset_fingerprint_matches(expected: Option<&AssetFingerprint>, path: &Path) -> bool {
+    let Some(expected) = expected else {
         return false;
     };
-    compute_asset_fingerprint(path).is_ok_and(|actual| actual == expected)
+    compute_asset_fingerprint(path).is_ok_and(|actual| &actual == expected)
 }
 
 fn validate_pin_manifest(manifest: &NotoPinManifest) -> CliResult<()> {

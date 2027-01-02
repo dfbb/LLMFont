@@ -9,6 +9,7 @@ pub mod glyph;
 pub mod raster;
 pub mod repair;
 pub mod svg;
+pub mod topology;
 
 pub use charset::{
     CharsetBlock, CharsetEntry, CharsetRole, LegacyPuaMapping, TargetCharset,
@@ -26,3 +27,7 @@ pub use glyph::{
 pub use raster::{rasterize_contours, rasterize_glyph, rasterize_outline, GrayBitmap, RasterOptions};
 pub use repair::RepairDirective;
 pub use svg::{parse_generative_svg, parse_svg, parse_svg_with_mode, KangxiSvgIndex, SvgParseMode};
+pub use topology::{
+    contour_nesting_depths, contour_sample_point, nesting_winding_ok, normalize_contour_winding,
+    normalize_contours_for_fill_rule,
+};

@@ -36,8 +36,8 @@ pub use pickle::{
 };
 pub use safetensors_io::{
     compute_asset_fingerprint, compute_asset_hash, compute_file_fingerprint,
-    write_safetensors_atomic, AssetFingerprint, CacheResult, CachedSafetensorsStatus,
-    FileFingerprint, SafetensorsAsset, SafetensorsCache, SafetensorsTensorWrite,
-    VerifiedSafetensorsMetadata,
+    verify_safetensors_asset_fast, write_safetensors_atomic, AssetFingerprint, CacheResult,
+    CachedSafetensorsStatus, FileFingerprint, SafetensorsAsset, SafetensorsCache,
+    SafetensorsTensorWrite, VerifiedSafetensorsAsset, VerifiedSafetensorsMetadata,
 };
-pub use tensor_source::{InMemoryTensorSource, TensorSource};
+pub use tensor_source::{InMemoryTensorSource, OpenedTensorSource, TensorSource};

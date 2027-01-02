@@ -5,24 +5,20 @@ use std::time::Duration;
 
 use llmfont_core::{CanonicalGlyph, GlyphProvenance, KangxiSvgIndex, TargetCharset};
 use llmfont_gen::{
-    assemble_content_references, load_kangxi_excluded_codepoints, load_noto_sc_faces,
-    retrieve_style_references, CompressionConfig, ContentRefProviders, ContentReferenceSet,
-    FlowVecFontSynthesizer, GenError, MissingGlyphSynthesizer, SamplingConfig,
-    SelectedStyleReference, StyleReferenceCandidate, SynthesisOutcome, SynthesizerConditioning,
-    NUM_REFERENCES,
+    load_kangxi_excluded_codepoints, CompressionConfig, ConditioningConfig, ConditioningSession,
+    GenError, MissingGlyphSynthesizer, ResolvedConditioning, SamplingConfig, SynthesisOutcome,
+    SynthesisParams, NUM_REFERENCES,
 };
 use llmfont_img::{
-    discover_calligraphy_dataset, load_manifest, preprocess_file, rank_samples_by_char,
-    PreprocessConfig, QualityWeights, SampleCandidate,
+    ingest_ranked_samples, ImgError, ManifestDiagnosticKind, PreprocessConfig, QualityWeights,
+    SampleIngestionRequest, SampleSource,
 };
-use llmfont_kage::{
-    extract_skeleton, ExpansionLimits, GlyphStandard, GlyphWikiIndex, KageStyle, StructuralSkeleton,
-};
+use llmfont_kage::{ExpansionLimits, GlyphStandard, GlyphWikiIndex, KageStyle};
 use llmfont_mlx::{clear_cache, memory_stats};
 use llmfont_pathops::CleanupConfig;
 use llmfont_qa::{
-    audit_sample_glyph_warning_only, run_quality_gate, ExecutorFailure, MissingGlyphExecutor,
-    QaError, QualityGateConfig, QualityGateRequest, RepairRequest, StyleStats,
+    run_quality_gate, ExecutorFailure, MissingGlyphExecutor, QaError, QualityGateConfig,
+    QualityGateRequest, RepairRequest,
 };
 use llmfont_ttf::{deliver_ttf_to_file, DeliveryOptions, FontMetadata, StylePairing};
 use llmfont_vec::{
@@ -34,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::assets::{
-    verify_and_load_noto_bundle, verify_offline_preflight_for_mode, FLOWVECFONT_ASSET_ID,
-    GLYPHWIKI_ASSET_ID, NOTO_ASSET_ID, STARVECTOR_ASSET_ID,
+    verify_and_load_noto_bundle, verify_offline_preflight_for_mode, GLYPHWIKI_ASSET_ID,
+    STARVECTOR_ASSET_ID,
 };
 use crate::astra::{
     validate_astra_model, BudgetedAstraGate, CodexAstraConfig, CodexTransport,
@@ -47,7 +43,11 @@ use crate::commands::parse_char_list;
 use crate::error::{CliError, CliResult, ExitCode};
 use crate::session::{SamplePrepAction, WorkspaceSession};
 use crate::store::{
-    AssetRecord, AstraAuditRecord, AstraBudgetSnapshot, SampleOutcomeCommit, WorkspaceOverrides,
+    AssetRecord, AstraAuditRecord, AstraBudgetSnapshot, FailedSampleCommit, SampleOutcomeCommit,
+    WorkspaceOverrides,
+};
+use crate::synth_launch::{
+    load_synthesizer, probe_codec_max_len, resolve_synthesizer_target, SynthesizerLaunchRequest,
 };
 
 pub const EXCLUDED_MODELS: [&str; 2] = [
@@ -105,10 +105,9 @@ const MIN_STYLE_POOL_SUPPLEMENT_TARGET: usize = 8;
 
 struct SynthesizerExecutor<'a> {
     synth: &'a mut dyn MissingGlyphSynthesizer,
-    base_cond: &'a SynthesizerConditioning<'a>,
-    fallback_style_refs: &'a [SelectedStyleReference; NUM_REFERENCES],
-    fallback_content_refs: &'a ContentReferenceSet,
-    prior_refs: Option<([SelectedStyleReference; NUM_REFERENCES], ContentReferenceSet)>,
+    cond: &'a ResolvedConditioning,
+    session: &'a ConditioningSession<'a>,
+    params: &'a SynthesisParams,
     prefetched_initial: Option<Result<SynthesisOutcome, GenError>>,
     used_stage3_fallback: bool,
     used_japan_fallback: bool,
@@ -118,24 +117,26 @@ struct SynthesizerExecutor<'a> {
 impl MissingGlyphExecutor for SynthesizerExecutor<'_> {
     fn synthesize_initial(
         &mut self,
-        codepoint: char,
+        _codepoint: char,
         seed: u64,
     ) -> Result<CanonicalGlyph, ExecutorFailure> {
         let res = if let Some(prefetched) = self.prefetched_initial.take() {
             prefetched
         } else {
-            let cond = SynthesizerConditioning {
-                codepoint,
+            let params = SynthesisParams {
                 seed,
-                ..copy_cond(self.base_cond)
+                sampling: SamplingConfig {
+                    seed,
+                    ..self.params.sampling
+                },
+                ..*self.params
             };
-            self.synth.synthesize(&cond)
+            self.synth.synthesize(self.cond, self.session, &params)
         };
         match res {
             Ok(outcome) => {
                 self.used_stage3_fallback |= outcome.used_stage3_fallback;
                 self.used_japan_fallback |= outcome.used_japan_fallback;
-                self.prior_refs = Some((outcome.style_refs, outcome.content_refs));
                 Ok(outcome.glyph)
             }
             Err(err) => Err(self.classify_gen_error(err)),
@@ -146,18 +147,9 @@ impl MissingGlyphExecutor for SynthesizerExecutor<'_> {
         &mut self,
         request: &RepairRequest<'_>,
     ) -> Result<CanonicalGlyph, ExecutorFailure> {
-        let (prior_styles, prior_content) = match &self.prior_refs {
-            Some((s, c)) => (s, c),
-            None => (self.fallback_style_refs, self.fallback_content_refs),
-        };
-        let cond = SynthesizerConditioning {
-            codepoint: request.codepoint,
-            skeleton: request.skeleton,
-            ..copy_cond(self.base_cond)
-        };
         match self
             .synth
-            .execute_repair(&cond, &request.action, prior_styles, prior_content)
+            .execute_repair(self.cond, self.session, self.params, &request.action)
         {
             Ok(glyph) => Ok(glyph),
             Err(err) => Err(self.classify_gen_error(err)),
@@ -186,32 +178,11 @@ impl SynthesizerExecutor<'_> {
     }
 }
 
-fn copy_cond<'a>(c: &'a SynthesizerConditioning<'a>) -> SynthesizerConditioning<'a> {
-    SynthesizerConditioning {
-        codepoint: c.codepoint,
-        skeleton: c.skeleton,
-        glyphwiki_index: c.glyphwiki_index,
-        glyph_standard: c.glyph_standard,
-        style_pool: c.style_pool,
-        style_candidates: c.style_candidates,
-        providers: c.providers,
-        seed: c.seed,
-        sampling: c.sampling,
-        cleanup_config: c.cleanup_config,
-        compression: c.compression,
-    }
-}
-
 /// Production CLI entrypoint for `llmfont build`: holds `WorkspaceLock` across the entire
 /// session, verifies offline assets before loading models, runs Stage 1 lazily with
-/// `SampleGlyphExtractor`, releases Stage 1 before Stage 2 loads `FlowVecFontSynthesizer`,
-/// and delivers the verified `.ttf` through `llmfont_ttf::deliver_ttf_to_file`.
+/// `SampleGlyphExtractor`, releases Stage 1 before Stage 2 loads the synthesizer via
+/// `synth_launch`, and delivers the verified `.ttf` through `llmfont_ttf::deliver_ttf_to_file`.
 pub fn run_build(args: &BuildArgs) -> CliResult<(DeliveryReport, ExitCode)> {
-    #[cfg(feature = "fontdiffuser")]
-    if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
-        eprintln!("{}", llmfont_gen::fontdiffuser::FONTDIFFUSER_LICENSE_NOTICE);
-    }
-
     let model_id = validate_astra_model(&args.astra_model)?.to_string();
     let mut session = open_build_session(args, &model_id)?;
     let charset = session.charset()?;
@@ -265,9 +236,17 @@ pub fn run_build(args: &BuildArgs) -> CliResult<(DeliveryReport, ExitCode)> {
         timeout: Duration::from_secs(120),
     });
 
-    let fvf_rec = session.get_asset(FLOWVECFONT_ASSET_ID)?;
-    let ext_vae = session.resolve_promoted_extended_vae_path(args.extended_vae.as_deref())?;
-    let (model_name, model_hash) = resolve_production_model_identity(args, fvf_rec.as_ref(), ext_vae.as_deref())?;
+    let launch_target = resolve_synthesizer_target(
+        Some(&session),
+        &SynthesizerLaunchRequest {
+            flowvecfont_ckpt: None,
+            extended_vae: args.extended_vae.as_deref(),
+            #[cfg(feature = "fontdiffuser")]
+            generator: args.generator,
+            #[cfg(feature = "fontdiffuser")]
+            fontdiffuser_dir: args.fontdiffuser_dir.as_deref(),
+        },
+    )?;
 
     let _mem = memory_stats();
     let res = run_build_inner(
@@ -275,76 +254,13 @@ pub fn run_build(args: &BuildArgs) -> CliResult<(DeliveryReport, ExitCode)> {
         args,
         &mut extractor,
         &mut transport,
-        model_name,
-        &model_hash,
-        || load_production_synthesizer(args, fvf_rec.as_ref(), ext_vae.as_deref()),
+        launch_target.model_name(),
+        launch_target.model_hash(),
+        || load_synthesizer(&launch_target, CleanupConfig::default()),
     );
     let _ = extractor.release();
     let _ = clear_cache();
     res
-}
-
-fn resolve_production_model_identity(
-    args: &BuildArgs,
-    fvf_rec: Option<&AssetRecord>,
-    ext_vae: Option<&Path>,
-) -> CliResult<(&'static str, String)> {
-    #[cfg(feature = "fontdiffuser")]
-    if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
-        let fd_dir = args
-            .fontdiffuser_dir
-            .as_deref()
-            .ok_or_else(|| CliError::AssetVerification {
-                asset: "model:fontdiffuser".into(),
-                reason: "pass --fontdiffuser-dir with --generator fontdiffuser".into(),
-            })?;
-        return Ok((
-            llmfont_gen::fontdiffuser::FONTDIFFUSER_MODEL_ID,
-            compute_dir_file_hash(fd_dir)?,
-        ));
-    }
-
-    let _ = args;
-    let rec = fvf_rec.ok_or_else(|| CliError::AssetVerification {
-        asset: FLOWVECFONT_ASSET_ID.into(),
-        reason: "FlowVecFont-REF/XL not prepared; run `llmfont prepare`".into(),
-    })?;
-    let model_hash = if let Some(ext_path) = ext_vae {
-        let (_, ext_sha) = sha256_file_streaming(ext_path)?;
-        format!("{}:ext:{ext_sha}", rec.sha256)
-    } else {
-        rec.sha256.clone()
-    };
-    Ok((llmfont_gen::MODEL_ID_REF_XL, model_hash))
-}
-
-fn load_production_synthesizer(
-    args: &BuildArgs,
-    fvf_rec: Option<&AssetRecord>,
-    ext_vae: Option<&Path>,
-) -> CliResult<Box<dyn MissingGlyphSynthesizer>> {
-    #[cfg(feature = "fontdiffuser")]
-    if args.generator == crate::cli::GeneratorChoice::FontDiffuser {
-        let fd_dir = args
-            .fontdiffuser_dir
-            .as_deref()
-            .ok_or_else(|| CliError::AssetVerification {
-                asset: "model:fontdiffuser".into(),
-                reason: "pass --fontdiffuser-dir with --generator fontdiffuser".into(),
-            })?;
-        return Ok(Box::new(llmfont_gen::FontDiffuserSynthesizer::load(fd_dir)?));
-    }
-
-    let _ = args;
-    let rec = fvf_rec.ok_or_else(|| CliError::AssetVerification {
-        asset: FLOWVECFONT_ASSET_ID.into(),
-        reason: "FlowVecFont-REF/XL not prepared; run `llmfont prepare`".into(),
-    })?;
-    Ok(Box::new(FlowVecFontSynthesizer::load(
-        Path::new(&rec.path),
-        ext_vae,
-        CleanupConfig::default(),
-    )?))
 }
 
 /// Core testable seam for `llmfont build` injecting Stage 1 `SampleGlyphExtractor`,
@@ -424,10 +340,6 @@ where
         .kangxi_dir
         .as_deref()
         .and_then(|d| load_kangxi_excluded_codepoints(d).ok());
-    let noto_faces = session
-        .get_asset(NOTO_ASSET_ID)?
-        .and_then(|r| PathBuf::from(r.path).parent().map(load_noto_sc_faces))
-        .unwrap_or_default();
 
     let target_chars: Vec<char> = if let Some(raw) = &args.chars {
         parse_char_list(raw)?
@@ -444,7 +356,7 @@ where
     let mut japan_fallbacks = BTreeSet::new();
     let mut stage3_fallback_codepoints = BTreeSet::new();
     let mut common_rule_flagged = Vec::new();
-    let mut confirmed_sample_glyphs: BTreeMap<char, CanonicalGlyph> =
+    let existing_confirmed_samples: BTreeMap<char, CanonicalGlyph> =
         session.load_all_accepted_sample_glyphs()?.into_iter().collect();
     let mut sample_count = 0usize;
     let mut fallback_to_missing_count = 0usize;
@@ -454,25 +366,29 @@ where
         .get_asset(STARVECTOR_ASSET_ID)?
         .map(|a| a.sha256);
 
-    // Stage 1: Sample Image ingestion via unified SampleGlyphExtractor (lazy StarVector-8B).
+    // Stage 1: Sample Image ingestion via unified `ingest_ranked_samples` + `SampleGlyphExtractor`.
     let skip_sample_extract = matches!(args.from_stage, Some(BuildStage::Generate | BuildStage::Compile));
-    let mut newly_accepted_prior_failures: BTreeMap<char, Vec<String>> = BTreeMap::new();
+    let mut reused_confirmed_samples = existing_confirmed_samples.clone();
+    let mut failed_commits: Vec<FailedSampleCommit> = Vec::new();
+    let mut outcome_commits: Vec<SampleOutcomeCommit> = Vec::new();
+    let mut extra_warnings_by_char: BTreeMap<char, Vec<String>> = BTreeMap::new();
     if !skip_sample_extract {
-        let (ranked_by_char, failed_sample_chars, selected_sample_set) =
-            load_ranked_samples(args, &charset, &target_set, &confirmed_sample_glyphs)?;
+        let (ranked_by_char, failed_sample_chars, manifest_warnings, selected_sample_set) =
+            load_ranked_samples(args, &charset, &target_set, &existing_confirmed_samples)?;
+        extra_warnings_by_char = manifest_warnings;
         for (ch, reasons) in &failed_sample_chars {
             if !selected_sample_set.contains(ch) || ranked_by_char.contains_key(ch) {
                 continue;
             }
             let reason = reasons.join("; ");
             let input_hash = hash_str_slice(reasons);
-            session.record_failed_sample_fallback(
-                *ch,
-                &charset,
-                &input_hash,
-                "stage1",
-                &reason,
-            )?;
+            failed_commits.push(FailedSampleCommit {
+                ch: *ch,
+                input_hash,
+                reason,
+                model_id: "stage1".into(),
+            });
+            reused_confirmed_samples.remove(ch);
             if target_set.contains(ch) {
                 fallback_to_missing_count += 1;
                 force_missing_chars.insert(*ch);
@@ -494,26 +410,27 @@ where
             );
             match session.check_or_prepare_sample(ch, &charset, &input_hash, &sample_key, "stage1")? {
                 SamplePrepAction::ReuseAccepted(g) => {
-                    confirmed_sample_glyphs.insert(ch, g);
+                    reused_confirmed_samples.insert(ch, g);
                     if target_set.contains(&ch) {
                         sample_count += 1;
                     }
                 }
                 SamplePrepAction::ReuseFallbackToMissing => {
+                    reused_confirmed_samples.remove(&ch);
                     if target_set.contains(&ch) {
                         fallback_to_missing_count += 1;
                         force_missing_chars.insert(ch);
                     }
                 }
                 SamplePrepAction::NeedsExtraction => {
-                    confirmed_sample_glyphs.remove(&ch);
+                    reused_confirmed_samples.remove(&ch);
                     needs_extract.push((ch, sample_key, cands.clone()));
                 }
             }
         }
 
         if args.vectorizer == VectorizerChoice::Geometric && needs_extract.len() > 1 {
-            // Perf Stage 1: parallel geometric extraction + single SQLite batch transaction.
+            // Perf Stage 1: parallel geometric extraction feeding single atomic finalize.
             let extracted: Vec<CliResult<SampleOutcomeCommit>> = needs_extract
                 .into_par_iter()
                 .map(|(ch, sample_key, cands)| {
@@ -537,112 +454,64 @@ where
                     })
                 })
                 .collect();
-            let mut batch_items = Vec::with_capacity(extracted.len());
             for item in extracted {
-                let commit = item?;
-                if matches!(commit.outcome, SampleExtractionOutcome::Accepted(_)) {
-                    newly_accepted_prior_failures.insert(commit.ch, commit.warnings.clone());
-                }
-                batch_items.push(commit);
-            }
-            for (ch, maybe_glyph) in session.commit_sample_outcomes_batch(&batch_items)? {
-                if let Some(glyph) = maybe_glyph {
-                    confirmed_sample_glyphs.insert(ch, glyph);
-                    if target_set.contains(&ch) {
-                        sample_count += 1;
-                    }
-                } else if target_set.contains(&ch) {
-                    fallback_to_missing_count += 1;
-                    force_missing_chars.insert(ch);
-                }
+                outcome_commits.push(item?);
             }
         } else {
             for (ch, sample_key, cands) in needs_extract {
                 let outcome = extractor.extract(ch, &cands)?;
-                let (winning_score, prior_msgs) = extract_score_and_prior_warnings(&outcome, &cands);
-                if let Some(glyph) = session.commit_sample_outcome(
+                let (winning_score, warnings) =
+                    extract_score_and_prior_warnings(&outcome, &cands);
+                outcome_commits.push(SampleOutcomeCommit {
                     ch,
-                    &sample_key,
-                    &outcome,
+                    sample_key,
+                    outcome,
                     winning_score,
-                    &prior_msgs,
-                )? {
-                    newly_accepted_prior_failures.insert(ch, prior_msgs);
-                    confirmed_sample_glyphs.insert(ch, glyph);
-                    if target_set.contains(&ch) {
-                        sample_count += 1;
-                    }
-                } else if target_set.contains(&ch) {
-                    fallback_to_missing_count += 1;
-                    force_missing_chars.insert(ch);
-                }
+                    warnings,
+                });
             }
         }
     } else {
         for &ch in &target_chars {
-            if confirmed_sample_glyphs.contains_key(&ch) {
+            if reused_confirmed_samples.contains_key(&ch) {
                 sample_count += 1;
             }
         }
     }
 
-    // Release Path A (StarVector-8B) Metal buffers strictly before Stage 2 loads FlowVecFont.
+    // Release Path A (StarVector-8B) Metal buffers strictly before Stage 2 loads synthesizer.
     extractor.release()?;
     let _ = clear_cache();
 
-    // Build StyleStats + StyleReferenceCandidates ONCE from ALL confirmed workspace Sample Glyphs
-    // (eliminates duplicate extract_skeleton calls inside Stage 1 & Stage 2).
-    let sample_artifact_hashes = session.load_sample_artifact_hashes()?;
-    let mut style_skel_by_char: BTreeMap<char, StructuralSkeleton> = BTreeMap::new();
-    let mut style_pairs = Vec::with_capacity(confirmed_sample_glyphs.len());
-    let mut style_candidates = Vec::with_capacity(confirmed_sample_glyphs.len());
-    let mut style_pool = Vec::with_capacity(confirmed_sample_glyphs.len());
-    for (&ch, glyph) in &confirmed_sample_glyphs {
-        let skel = extract_skeleton(&gw_index, ch, glyph_standard, limits).ok();
-        if let Some(ref s) = skel {
-            style_skel_by_char.insert(ch, s.clone());
-            style_candidates.push(StyleReferenceCandidate {
-                codepoint: ch,
-                skeleton: s.clone(),
-                glyph: glyph.clone(),
-            });
+    // Atomic Stage 1 finalize: computes StyleStats ONCE across all confirmed samples, runs
+    // `audit_sample_glyph_warning_only`, merges prior failures + manifest warnings without
+    // overwriting `warnings_json`, and commits failures/outcomes/warnings in ONE transaction.
+    let stage1 = session.finalize_stage1_samples(
+        &charset,
+        &reused_confirmed_samples,
+        &failed_commits,
+        &outcome_commits,
+        &extra_warnings_by_char,
+        &gw_index,
+        glyph_standard,
+        limits,
+        &qa_cfg,
+    )?;
+    for (ch, maybe_glyph) in &stage1.committed {
+        if !target_set.contains(ch) {
+            continue;
         }
-        style_pairs.push((glyph, skel));
-        style_pool.push(glyph.clone());
-    }
-    let style_stat_refs: Vec<(&CanonicalGlyph, Option<&StructuralSkeleton>)> = style_pairs
-        .iter()
-        .map(|(g, s)| (*g, s.as_ref()))
-        .collect();
-    let style_stats = if style_stat_refs.is_empty() {
-        StyleStats::default()
-    } else {
-        StyleStats::from_samples(&style_stat_refs)
-    };
-
-    // Bug #10: run Stage 1 sample warning audits AFTER real style_stats are computed.
-    if !newly_accepted_prior_failures.is_empty() {
-        let mut warning_updates = Vec::with_capacity(newly_accepted_prior_failures.len());
-        for (ch, prior_msgs) in newly_accepted_prior_failures {
-            let Some(glyph) = confirmed_sample_glyphs.get(&ch) else {
-                continue;
-            };
-            let audit = audit_sample_glyph_warning_only(
-                glyph,
-                style_skel_by_char.get(&ch),
-                &style_stats,
-                &qa_cfg,
-            )?;
-            let mut warn_msgs: Vec<String> =
-                audit.warnings.iter().map(|w| w.message.clone()).collect();
-            warn_msgs.extend(prior_msgs);
-            warning_updates.push((ch, warn_msgs));
+        if maybe_glyph.is_some() {
+            sample_count += 1;
+        } else {
+            fallback_to_missing_count += 1;
+            force_missing_chars.insert(*ch);
         }
-        session.persist_sample_warnings_batch(&warning_updates)?;
     }
-
-    let sample_warnings: Vec<SampleWarningSummary> = session
-        .load_all_sample_warnings()?
+    let confirmed_sample_glyphs = stage1.confirmed_sample_glyphs;
+    let style_stats = stage1.style_stats;
+    let sample_warnings: Vec<SampleWarningSummary> = stage1
+        .sample_warnings
         .into_iter()
         .filter(|(ch, _)| target_set.contains(ch))
         .map(|(ch, warnings)| SampleWarningSummary {
@@ -651,12 +520,34 @@ where
         })
         .collect();
 
+    // Build workspace-scoped ConditioningSession BEFORE read-only cache preflight so `probe_key`
+    // and `eff_key` share the exact same pure-Rust `max_len`-screened candidate pool.
+    let style_glyphs_all: Vec<CanonicalGlyph> =
+        confirmed_sample_glyphs.values().cloned().collect();
+    let resolved_ext_vae =
+        session.resolve_promoted_extended_vae_path(args.extended_vae.as_deref())?;
+    let expected_max_len = probe_codec_max_len(model_name, resolved_ext_vae.as_deref());
+    let mut cond_session = ConditioningSession::new(
+        &gw_index,
+        noto_bundle.serif_sc(),
+        noto_bundle.sans_sc(),
+        kangxi_index.as_ref(),
+        kangxi_excluded.as_ref(),
+        &style_glyphs_all,
+        ConditioningConfig {
+            glyph_standard,
+            kage_style: KageStyle::Mincho,
+            kage_limits: limits,
+            cleanup_config: cleanup_cfg,
+            compression,
+            max_len: expected_max_len,
+            upem: llmfont_core::CANONICAL_UPEM,
+        },
+    )
+    .with_artifact_hashes(&stage1.artifact_hashes);
+
     for &ch in &target_chars {
-        let skel = style_skel_by_char
-            .get(&ch)
-            .cloned()
-            .or_else(|| extract_skeleton(&gw_index, ch, glyph_standard, limits).ok());
-        if let Some(skel) = skel {
+        if let Some(skel) = cond_session.skeleton_for(ch) {
             if skel.variant.used_japan_fallback || !skel.subcomponent_japan_fallbacks.is_empty() {
                 japan_fallbacks.insert(format!("U+{:04X}", ch as u32));
             }
@@ -664,175 +555,139 @@ where
     }
 
     // Stage 2: Missing Glyph synthesis via unified 3-tier `llmfont_qa::run_quality_gate`
-    // with precomputed style_candidates, VAE mu caching, and B=8 Tier-1 micro-batching.
+    // with pre-screened ConditioningSession, once-per-character resolution, and B=8 micro-batches.
     let skip_generate = matches!(args.from_stage, Some(BuildStage::Compile));
     if !skip_generate {
-        let providers = ContentRefProviders {
-            noto_serif_sc: noto_faces.first(),
-            noto_sans_sc: noto_faces.get(1),
-            kangxi: kangxi_index.as_ref(),
-            kangxi_excluded: kangxi_excluded.as_ref(),
-            kage_index: Some(&gw_index),
-            kage_standard: glyph_standard,
-            kage_style: KageStyle::Mincho,
-            kage_limits: limits,
-        };
-
-        struct MissingWorkItem {
-            ch: char,
-            skel: Option<StructuralSkeleton>,
-            style_refs: [SelectedStyleReference; NUM_REFERENCES],
-            eff_key: String,
-        }
-        let compute_missing_key = |ch: char,
-                                   skel: Option<&StructuralSkeleton>,
-                                   cands: &[StyleReferenceCandidate]|
-         -> CliResult<(
-            [SelectedStyleReference; NUM_REFERENCES],
-            Vec<char>,
-            String,
-        )> {
-            if cands.len() < NUM_REFERENCES {
-                return Err(CliError::Input(format!(
-                    "need at least {NUM_REFERENCES} confirmed Sample Glyphs for style conditioning (found {})",
-                    cands.len()
-                )));
-            }
-            let style_refs = if let Some(target_skel) = skel {
-                retrieve_style_references(target_skel, ch, cands)?
-            } else {
-                std::array::from_fn(|i| SelectedStyleReference {
-                    codepoint: cands[i].codepoint,
-                    glyph: cands[i].glyph.clone(),
-                    score: 0.0,
-                    rank: i,
-                })
+        let compute_missing_key =
+            |ch: char,
+             skel: Option<&llmfont_kage::StructuralSkeleton>,
+             session_ref: &ConditioningSession<'_>|
+             -> CliResult<(Vec<char>, String)> {
+                let style_refs = session_ref.resolve_style_refs(ch, skel)?;
+                let ref_cps: Vec<char> = style_refs.iter().map(|r| r.codepoint).collect();
+                let upstream_hashes: Vec<String> = style_refs
+                    .iter()
+                    .map(|r| {
+                        r.artifact_hash
+                            .clone()
+                            .unwrap_or_else(|| format!("missing:U+{:04X}", r.codepoint as u32))
+                    })
+                    .collect();
+                let eff_key = CacheKeyInputs {
+                    input_hash: format!("missing:U+{:04X}:seed={}", ch as u32, args.seed),
+                    upstream_hashes,
+                    model_hashes: vec![model_hash.to_string()],
+                    algorithm_version: ws_cfg.algorithm_version.clone(),
+                    glyph_standard,
+                    common_rule_version: ws_cfg.common_rule_version.clone(),
+                }
+                .compute_key();
+                Ok((ref_cps, eff_key))
             };
-            let ref_cps: Vec<char> = style_refs.iter().map(|r| r.codepoint).collect();
-            let upstream_hashes: Vec<String> = ref_cps
-                .iter()
-                .map(|c| {
-                    sample_artifact_hashes
-                        .get(c)
-                        .cloned()
-                        .unwrap_or_else(|| format!("missing:U+{:04X}", *c as u32))
-                })
-                .collect();
-            let eff_key = CacheKeyInputs {
-                input_hash: format!("missing:U+{:04X}:seed={}", ch as u32, args.seed),
-                upstream_hashes,
-                model_hashes: vec![model_hash.to_string()],
-                algorithm_version: ws_cfg.algorithm_version.clone(),
-                glyph_standard,
-                common_rule_version: ws_cfg.common_rule_version.clone(),
-            }
-            .compute_key();
-            Ok((style_refs, ref_cps, eff_key))
-        };
 
-        // Read-only cache pre-check so full cache hits never load the synthesizer.
-        let mut target_skels: Vec<(char, Option<StructuralSkeleton>)> = Vec::new();
+        // Read-only cache pre-check using the screened candidate pool so 100% cache hits
+        // (even when overlong Sample Glyphs are present) never load MLX weights.
+        struct ProbeItem {
+            ch: char,
+            skel: Option<llmfont_kage::StructuralSkeleton>,
+            ref_cps: Vec<char>,
+            key: String,
+            cache_hit: bool,
+        }
+        let mut probe_items: Vec<ProbeItem> = Vec::new();
         let mut needs_synth = false;
         for &ch in &target_chars {
             if confirmed_sample_glyphs.contains_key(&ch) && !force_missing_chars.contains(&ch) {
                 continue;
             }
-            let skel = extract_skeleton(&gw_index, ch, glyph_standard, limits).ok();
-            let (_, _, probe_key) = compute_missing_key(ch, skel.as_ref(), &style_candidates)?;
-            if !session.has_valid_missing_cache(ch, &probe_key)? {
+            let skel = cond_session.skeleton_for(ch);
+            let (ref_cps, key) = compute_missing_key(ch, skel.as_ref(), &cond_session)?;
+            let cache_hit = session.has_valid_missing_cache(ch, &key)?;
+            if !cache_hit {
                 needs_synth = true;
             }
-            target_skels.push((ch, skel));
+            probe_items.push(ProbeItem {
+                ch,
+                skel,
+                ref_cps,
+                key,
+                cache_hit,
+            });
         }
 
         if needs_synth {
-            // Standards #2: screen & cache style candidates BEFORE computing eff_key and
-            // recording SQLite glyph_dependencies so keys, deps, and VAE refs stay 100% aligned.
             let mut synth = load_synthesizer()?;
-            let usable_candidates =
-                synth.precache_style_candidates(&style_candidates, &compression);
-            if usable_candidates.len() < NUM_REFERENCES {
+            let rescreened = synth.codec_max_len() != cond_session.config().max_len;
+            if rescreened {
+                cond_session.rescreen_for_max_len(synth.codec_max_len());
+            }
+            let usable =
+                synth.precache_style_candidates(cond_session.screened_candidates(), &compression);
+            if usable.len() < NUM_REFERENCES {
                 return Err(CliError::Gen(GenError::InsufficientStyleReferences {
-                    available: usable_candidates.len(),
+                    available: usable.len(),
                     required: NUM_REFERENCES,
                 }));
             }
 
+            struct MissingWorkItem {
+                cond: ResolvedConditioning,
+                eff_key: String,
+            }
             let mut missing_work = Vec::new();
-            for (ch, skel) in target_skels {
-                let (style_refs, ref_cps, eff_key) =
-                    compute_missing_key(ch, skel.as_ref(), &usable_candidates)?;
-                if session.check_or_prepare_missing(ch, &charset, &eff_key, &ref_cps, model_name)? {
+            for item in probe_items {
+                if !rescreened && item.cache_hit {
                     continue;
                 }
-                missing_work.push(MissingWorkItem {
-                    ch,
-                    skel,
-                    style_refs,
-                    eff_key,
-                });
+                let (ref_cps, eff_key) = if rescreened {
+                    compute_missing_key(item.ch, item.skel.as_ref(), &cond_session)?
+                } else {
+                    (item.ref_cps, item.key)
+                };
+                if session.check_or_prepare_missing(
+                    item.ch,
+                    &charset,
+                    &eff_key,
+                    &ref_cps,
+                    model_name,
+                )? {
+                    continue;
+                }
+                let cond = cond_session.resolve_character_with_skeleton(item.ch, item.skel)?;
+                missing_work.push(MissingWorkItem { cond, eff_key });
             }
 
-            let base_sampling = SamplingConfig {
-                seed: args.seed,
-                ..SamplingConfig::default()
-            };
+            let params = SynthesisParams::new(args.seed)
+                .with_sampling(SamplingConfig {
+                    seed: args.seed,
+                    ..SamplingConfig::default()
+                })
+                .with_compression(compression)
+                .with_cleanup_config(cleanup_cfg);
 
             for chunk in missing_work.chunks(TIER1_MICRO_BATCH_SIZE) {
-                let batch_conds: Vec<SynthesizerConditioning<'_>> = chunk
-                    .iter()
-                    .map(|item| SynthesizerConditioning {
-                        codepoint: item.ch,
-                        skeleton: item.skel.as_ref(),
-                        glyphwiki_index: &gw_index,
-                        glyph_standard,
-                        style_pool: &style_pool,
-                        style_candidates: &usable_candidates,
-                        providers: &providers,
-                        seed: args.seed,
-                        sampling: base_sampling,
-                        cleanup_config: &cleanup_cfg,
-                        compression: &compression,
-                    })
-                    .collect();
-                let batch_outs = synth.synthesize_batch(&batch_conds);
+                let batch_items: Vec<(&ResolvedConditioning, &SynthesisParams)> =
+                    chunk.iter().map(|item| (&item.cond, &params)).collect();
+                let batch_outs = synth.synthesize_batch(&batch_items, &cond_session);
 
                 for (item, initial_res) in chunk.iter().zip(batch_outs) {
-                    let style_refs = item.style_refs.clone();
-                    let content_refs = assemble_content_references(item.ch, &providers)?;
-                    let raw_content_outlines: Vec<llmfont_core::RawOutline> =
-                        content_refs.slots.iter().map(|s| s.outline.clone()).collect();
-                    let style_glyphs: Vec<CanonicalGlyph> =
-                        style_refs.iter().map(|r| r.glyph.clone()).collect();
+                    let raw_content_outlines = item.cond.raw_content_outlines();
+                    let style_glyphs = item.cond.style_ref_glyphs();
 
-                    let base_cond = SynthesizerConditioning {
-                        codepoint: item.ch,
-                        skeleton: item.skel.as_ref(),
-                        glyphwiki_index: &gw_index,
-                        glyph_standard,
-                        style_pool: &style_pool,
-                        style_candidates: &usable_candidates,
-                        providers: &providers,
-                        seed: args.seed,
-                        sampling: base_sampling,
-                        cleanup_config: &cleanup_cfg,
-                        compression: &compression,
-                    };
                     let mut exec = SynthesizerExecutor {
                         synth: synth.as_mut(),
-                        base_cond: &base_cond,
-                        fallback_style_refs: &style_refs,
-                        fallback_content_refs: &content_refs,
-                        prior_refs: None,
+                        cond: &item.cond,
+                        session: &cond_session,
+                        params: &params,
                         prefetched_initial: Some(initial_res),
                         used_stage3_fallback: false,
-                        used_japan_fallback: false,
+                        used_japan_fallback: item.cond.used_japan_fallback,
                         fatal_error: None,
                     };
                     let mut gate_req = QualityGateRequest::new(
-                        item.ch,
+                        item.cond.codepoint,
                         args.seed,
-                        item.skel.as_ref(),
+                        item.cond.skeleton.as_ref(),
                         &style_stats,
                         &qa_cfg,
                     );
@@ -857,15 +712,16 @@ where
                     };
 
                     if exec.used_japan_fallback {
-                        japan_fallbacks.insert(format!("U+{:04X}", item.ch as u32));
+                        japan_fallbacks.insert(format!("U+{:04X}", item.cond.codepoint as u32));
                     }
                     if exec.used_stage3_fallback {
-                        stage3_fallback_codepoints.insert(format!("U+{:04X}", item.ch as u32));
+                        stage3_fallback_codepoints
+                            .insert(format!("U+{:04X}", item.cond.codepoint as u32));
                     }
                     if outcome.common_rule_flagged {
-                        common_rule_flagged.push(format!("U+{:04X}", item.ch as u32));
+                        common_rule_flagged.push(format!("U+{:04X}", item.cond.codepoint as u32));
                     }
-                    session.commit_missing_outcome(item.ch, &item.eff_key, &outcome)?;
+                    session.commit_missing_outcome(item.cond.codepoint, &item.eff_key, &outcome)?;
                 }
             }
         }
@@ -1036,6 +892,7 @@ fn sample_cache_key(
 type RankedSamplesLoad = (
     BTreeMap<char, Vec<llmfont_img::RankedSample>>,
     BTreeMap<char, Vec<String>>,
+    BTreeMap<char, Vec<String>>,
     BTreeSet<char>,
 );
 
@@ -1045,98 +902,56 @@ fn load_ranked_samples(
     target_set: &BTreeSet<char>,
     confirmed_sample_glyphs: &BTreeMap<char, CanonicalGlyph>,
 ) -> CliResult<RankedSamplesLoad> {
-    let pre_cfg = PreprocessConfig::default();
-    let weights = QualityWeights::default();
-    let mut raw_entries: Vec<(String, char, PathBuf, bool)> =
-        if let Some(manifest_path) = &args.samples_manifest {
-            let ingested = load_manifest(manifest_path, charset)?;
-            if !ingested.diagnostics.is_empty() {
-                let summary = ingested
-                    .diagnostics
-                    .iter()
-                    .map(|d| format!("#{} ({:?}): {}", d.index, d.kind, d.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(CliError::Input(format!(
-                    "sample manifest validation failed: {summary}"
-                )));
-            }
-            ingested
-                .entries
-                .into_iter()
-                .map(|e| (e.source_id, e.character, e.path, e.primary))
-                .collect()
-        } else if let Some(dir) = &args.samples_dir {
-            let discovered: Vec<(String, char, PathBuf, bool)> =
-                discover_calligraphy_dataset(dir, None)?
-                    .into_iter()
-                    .filter(|d| charset.is_han(d.character))
-                    .map(|d| (d.source_id, d.character, d.path, false))
-                    .collect();
-            if discovered.is_empty() {
-                return Err(CliError::Input(format!(
-                    "--samples-dir `{}` contained 0 valid Han sample images",
-                    dir.display()
-                )));
-            }
-            discovered
-        } else {
-            Vec::new()
-        };
+    let source = if let Some(manifest_path) = &args.samples_manifest {
+        SampleSource::Manifest(manifest_path.clone())
+    } else if let Some(dir) = &args.samples_dir {
+        SampleSource::Directory {
+            root: dir.clone(),
+            style: None,
+        }
+    } else {
+        return Ok((
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            target_set.clone(),
+        ));
+    };
 
-    // Bug #10: when --chars selects a subset, preprocess ONLY target_set hits (plus deterministic
-    // extra samples solely when workspace + target hits cannot populate a 4-ref style_pool).
-    let mut selected_chars: BTreeSet<char> = target_set.clone();
+    let mut req = SampleIngestionRequest::new(source, charset);
+    req.preprocess = PreprocessConfig::default();
+    req.weights = QualityWeights::default();
+    req.min_style_pool_target = MIN_STYLE_POOL_SUPPLEMENT_TARGET;
     if args.chars.is_some() {
-        let mut available_style_chars: BTreeSet<char> =
-            confirmed_sample_glyphs.keys().copied().collect();
-        for (_, ch, _, _) in &raw_entries {
-            if target_set.contains(ch) {
-                available_style_chars.insert(*ch);
-            }
-        }
-        if available_style_chars.len() < MIN_STYLE_POOL_SUPPLEMENT_TARGET {
-            let mut extras: Vec<(char, String)> = raw_entries
-                .iter()
-                .filter(|(_, ch, _, _)| !available_style_chars.contains(ch))
-                .map(|(sid, ch, _, _)| (*ch, sid.clone()))
-                .collect();
-            extras.sort();
-            for (ch, _) in extras {
-                if available_style_chars.len() >= MIN_STYLE_POOL_SUPPLEMENT_TARGET {
-                    break;
-                }
-                if available_style_chars.insert(ch) {
-                    selected_chars.insert(ch);
-                }
-            }
-        }
-        raw_entries.retain(|(_, ch, _, _)| selected_chars.contains(ch));
+        req.target_chars = Some(target_set.clone());
+        req.existing_style_chars = confirmed_sample_glyphs.keys().copied().collect();
     }
 
-    let processed: Vec<Result<SampleCandidate, (char, String)>> = raw_entries
-        .into_par_iter()
-        .map(|(source_id, ch, path, pinned_primary)| match preprocess_file(&path, &pre_cfg) {
-            Ok(normalized) => Ok(SampleCandidate {
-                source_id,
-                character: ch,
-                path: Some(path),
-                pinned_primary,
-                normalized,
-            }),
-            Err(err) => Err((ch, format!("{source_id}: {err}"))),
-        })
-        .collect();
+    let ingested = ingest_ranked_samples(&req).map_err(|err| match err {
+        ImgError::InvalidManifest(_) | ImgError::InvalidConfig(_) => CliError::Input(err.to_string()),
+        other => CliError::Img(other),
+    })?;
 
-    let mut candidates = Vec::new();
-    let mut failed: BTreeMap<char, Vec<String>> = BTreeMap::new();
-    for item in processed {
-        match item {
-            Ok(c) => candidates.push(c),
-            Err((ch, msg)) => failed.entry(ch).or_default().push(msg),
+    let mut extra_warnings_by_char: BTreeMap<char, Vec<String>> = BTreeMap::new();
+    for diag in ingested.warnings {
+        if diag.kind == ManifestDiagnosticKind::DuplicatePrimary {
+            if let Some(ch) = diag.character {
+                extra_warnings_by_char
+                    .entry(ch)
+                    .or_default()
+                    .push(diag.message);
+            } else {
+                eprintln!("sample manifest warning: {}", diag.message);
+            }
         }
     }
-    Ok((rank_samples_by_char(candidates, &weights), failed, selected_chars))
+
+    Ok((
+        ingested.ranked_by_char,
+        ingested.failed_by_char,
+        extra_warnings_by_char,
+        ingested.selected_chars,
+    ))
 }
 
 fn hash_str_slice(items: &[String]) -> String {
@@ -1161,26 +976,6 @@ fn compute_sample_group_hash(cands: &[llmfont_img::RankedSample]) -> CliResult<S
             hasher.update(digest.as_bytes());
         }
         hasher.update(b"\n");
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-#[cfg(feature = "fontdiffuser")]
-fn compute_dir_file_hash(dir: &Path) -> CliResult<String> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let p = entry?.path();
-        if p.is_file() {
-            paths.push(p);
-        }
-    }
-    paths.sort();
-    let mut hasher = Sha256::new();
-    for p in paths {
-        let (len, sha) = sha256_file_streaming(&p)?;
-        hasher.update(p.file_name().unwrap_or_default().to_string_lossy().as_bytes());
-        hasher.update(len.to_le_bytes());
-        hasher.update(sha.as_bytes());
     }
     Ok(hex::encode(hasher.finalize()))
 }

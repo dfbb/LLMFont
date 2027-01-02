@@ -10,7 +10,9 @@ pub use error::{CleanupDiagnostics, PathOpsError, PathOpsResult};
 pub use geometry::{insert_extrema, missing_extrema_count};
 pub use planar::{boolean_union, find_self_intersections, try_find_self_intersections};
 pub use refit::refit_contours;
-pub use validate::{normalize_winding, validate_contours};
+pub use validate::{
+    audit_contour_geometry, normalize_winding, validate_contours, ContourGeometryReport,
+};
 
 use llmfont_core::{CanonicalGlyph, CubicContour, FillRule, GlyphProvenance, Point, RawOutline};
 

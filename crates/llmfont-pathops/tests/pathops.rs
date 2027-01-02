@@ -2,9 +2,9 @@ use llmfont_core::{
     CubicContour, CubicSegment, FillRule, GlyphProvenance, Point, RawOutline, Winding,
 };
 use llmfont_pathops::{
-    boolean_union, cleanup_outline, cleanup_outline_with_report, find_self_intersections,
-    insert_extrema, missing_extrema_count, normalize_winding, refit_contours, CleanupConfig,
-    MetricsPolicy, PathOpsError,
+    audit_contour_geometry, boolean_union, cleanup_outline, cleanup_outline_with_report,
+    find_self_intersections, insert_extrema, missing_extrema_count, normalize_winding,
+    refit_contours, CleanupConfig, ContourGeometryReport, MetricsPolicy, PathOpsError,
 };
 
 fn rect_cw(x0: f64, y0: f64, x1: f64, y1: f64) -> CubicContour {
@@ -1022,4 +1022,96 @@ fn boolean_union_survives_near_tangent_and_vertex_near_endpoint_strokes() {
         wu_res.iter().map(|c| c.signed_area()).collect::<Vec<_>>()
     );
     assert!(try_find_self_intersections(&wu_res).unwrap().is_empty());
+}
+
+#[test]
+fn audit_contour_geometry_reports_topology_winding_and_structural_defects() {
+    // 1) Empty outline.
+    let empty: ContourGeometryReport = audit_contour_geometry(&[], 4.0, 1e-4);
+    assert!(empty.is_empty);
+    assert!(!empty.is_valid());
+    assert!(empty.has_invalid_geometry());
+    assert_eq!(empty.outer_contour_count, 0);
+    assert_eq!(empty.hole_contour_count, 0);
+
+    // 2) Valid concave C-shape with island in open bay (outer #2) and true hole inside spine.
+    let c_shape = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(100.0, 100.0), Point::new(100.0, 700.0)),
+        CubicSegment::from_line(Point::new(100.0, 700.0), Point::new(800.0, 700.0)),
+        CubicSegment::from_line(Point::new(800.0, 700.0), Point::new(800.0, 540.0)),
+        CubicSegment::from_line(Point::new(800.0, 540.0), Point::new(300.0, 540.0)),
+        CubicSegment::from_line(Point::new(300.0, 540.0), Point::new(300.0, 260.0)),
+        CubicSegment::from_line(Point::new(300.0, 260.0), Point::new(800.0, 260.0)),
+        CubicSegment::from_line(Point::new(800.0, 260.0), Point::new(800.0, 100.0)),
+        CubicSegment::from_line(Point::new(800.0, 100.0), Point::new(100.0, 100.0)),
+    ]);
+    let bay_island = rect_cw(420.0, 330.0, 680.0, 470.0);
+    let mut spine_hole = rect_cw(150.0, 300.0, 250.0, 500.0);
+    spine_hole.reverse();
+    let ok_rep = audit_contour_geometry(&[c_shape, bay_island, spine_hole], 4.0, 1e-4);
+    assert!(ok_rep.is_valid(), "expected valid report, got {ok_rep:?}");
+    assert!(!ok_rep.has_invalid_geometry());
+    assert_eq!(ok_rep.outer_contour_count, 2);
+    assert_eq!(ok_rep.hole_contour_count, 1);
+    assert_eq!(ok_rep.winding_error, None);
+    assert_eq!(ok_rep.self_intersection_count, 0);
+    assert_eq!(ok_rep.missing_extrema_count, 0);
+
+    // 3) Reversed inner hole (CW inside CW outer) is classified as 1 outer + 1 hole and flagged.
+    let outer = rect_cw(100.0, 0.0, 900.0, 800.0);
+    let reversed_hole = rect_cw(250.0, 150.0, 750.0, 650.0);
+    let rev_rep = audit_contour_geometry(&[outer, reversed_hole], 4.0, 1e-4);
+    assert!(!rev_rep.is_valid());
+    assert!(rev_rep.has_invalid_geometry());
+    assert_eq!(rev_rep.outer_contour_count, 1);
+    assert_eq!(rev_rep.hole_contour_count, 1);
+    assert!((rev_rep.total_outer_area - 640_000.0).abs() < 1e-2);
+    assert!(
+        rev_rep
+            .winding_error
+            .as_deref()
+            .is_some_and(|e| e.contains("contour 1") && e.contains("depth 1")),
+        "unexpected winding_error: {:?}",
+        rev_rep.winding_error
+    );
+
+    // 4) Mixed empty, non-finite, unclosed, and degenerate contours.
+    let empty_c = CubicContour::new(vec![]);
+    let nan_c = CubicContour::new(vec![CubicSegment::from_line(
+        Point::new(0.0, 0.0),
+        Point::new(f64::NAN, 10.0),
+    )]);
+    let open_c = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(0.0, 0.0), Point::new(0.0, 200.0)),
+        CubicSegment::from_line(Point::new(0.0, 200.0), Point::new(200.0, 200.0)),
+    ]);
+    let tiny_c = rect_cw(500.0, 500.0, 501.0, 501.0); // area = 1.0 <= 4.0
+    let bad_rep = audit_contour_geometry(&[empty_c, nan_c, open_c, tiny_c], 4.0, 1e-4);
+    assert_eq!(bad_rep.empty_contours, vec![0]);
+    assert_eq!(bad_rep.non_finite_contours, vec![1]);
+    assert_eq!(bad_rep.unclosed_contours, vec![2]);
+    assert_eq!(bad_rep.degenerate_contours.len(), 1);
+    assert_eq!(bad_rep.degenerate_contours[0].0, 3);
+    assert!(bad_rep.has_invalid_geometry());
+
+    // 5) Missing extrema alone fails is_valid() without marking has_invalid_geometry().
+    let mut ellipse = rotated_ellipse_ccw(500.0, 400.0, 200.0, 120.0, 0.7);
+    ellipse.reverse(); // make CW so winding is valid
+    let ext_rep = audit_contour_geometry(&[ellipse], 4.0, 1e-4);
+    assert!(!ext_rep.has_invalid_geometry());
+    assert!(!ext_rep.is_valid());
+    assert!(ext_rep.missing_extrema_count >= 4);
+
+    // 6) Bowtie self-intersection is caught alongside degeneracy.
+    let bowtie = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(150.0, 100.0), Point::new(850.0, 700.0)),
+        CubicSegment::from_line(Point::new(850.0, 700.0), Point::new(850.0, 100.0)),
+        CubicSegment::from_line(Point::new(850.0, 100.0), Point::new(150.0, 700.0)),
+        CubicSegment::from_line(Point::new(150.0, 700.0), Point::new(150.0, 100.0)),
+    ]);
+    let bow_rep = audit_contour_geometry(&[bowtie], llmfont_core::MIN_CONTOUR_AREA, 1e-3);
+    assert!(bow_rep.has_invalid_geometry());
+    assert!(bow_rep.self_intersection_count >= 1);
+    assert_eq!(bow_rep.degenerate_contours.len(), 1);
+    assert_eq!(bow_rep.winding_error, None);
 }

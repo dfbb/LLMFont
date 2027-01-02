@@ -266,6 +266,93 @@ fn detects_self_intersection_and_missing_extrema_via_raw_outline_audit() {
 }
 
 #[test]
+fn detects_reversed_inner_hole_and_classifies_concave_bay_topology_via_raw_outline_audit() {
+    use llmfont_qa::{audit_outline, DefectSeverity};
+
+    let rect_cw = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        CubicContour::new(vec![
+            CubicSegment::from_line(Point::new(x0, y0), Point::new(x0, y1)),
+            CubicSegment::from_line(Point::new(x0, y1), Point::new(x1, y1)),
+            CubicSegment::from_line(Point::new(x1, y1), Point::new(x1, y0)),
+            CubicSegment::from_line(Point::new(x1, y0), Point::new(x0, y0)),
+        ])
+    };
+
+    // CW outer + CW reversed inner hole: previously misclassified as 2 outers and missed!
+    let outer = rect_cw(100.0, 0.0, 900.0, 800.0);
+    let reversed_hole = rect_cw(250.0, 150.0, 750.0, 650.0);
+    let bad_raw = RawOutline::new(
+        Some('回'),
+        vec![outer.clone(), reversed_hole],
+        FillRule::NonZero,
+        Some(1000.0),
+    );
+    let cfg = QualityGateConfig::default();
+    let bad_report = audit_outline(&bad_raw, None, &StyleStats::default(), &cfg, cfg.max_local_retries);
+
+    assert!(!bad_report.is_valid_non_empty);
+    assert!(!bad_report.passed_local_gate);
+    assert_eq!(bad_report.metrics.outer_contour_count, 1);
+    assert_eq!(bad_report.metrics.hole_contour_count, 1);
+    assert!(
+        bad_report.defects.iter().any(|d| {
+            d.kind == DefectKind::InvalidGeometry
+                && d.severity == DefectSeverity::Critical
+                && d.message.contains("depth 1")
+        }),
+        "expected critical winding defect at depth 1, got {:?}",
+        bad_report.defects
+    );
+
+    // Valid CW outer + CCW hole emits zero InvalidGeometry defects.
+    let mut valid_hole = rect_cw(250.0, 150.0, 750.0, 650.0);
+    valid_hole.reverse();
+    let ok_raw = RawOutline::new(
+        Some('回'),
+        vec![outer, valid_hole],
+        FillRule::NonZero,
+        Some(1000.0),
+    );
+    let ok_report = audit_outline(&ok_raw, None, &StyleStats::default(), &cfg, cfg.max_local_retries);
+    assert_eq!(ok_report.metrics.outer_contour_count, 1);
+    assert_eq!(ok_report.metrics.hole_contour_count, 1);
+    assert!(
+        !ok_report.defects.iter().any(|d| d.kind == DefectKind::InvalidGeometry),
+        "unexpected InvalidGeometry on valid ring: {:?}",
+        ok_report.defects
+    );
+
+    // Concave C-shape with CW island inside its open bay and CCW hole inside its spine.
+    let c_shape = CubicContour::new(vec![
+        CubicSegment::from_line(Point::new(100.0, 100.0), Point::new(100.0, 700.0)),
+        CubicSegment::from_line(Point::new(100.0, 700.0), Point::new(800.0, 700.0)),
+        CubicSegment::from_line(Point::new(800.0, 700.0), Point::new(800.0, 540.0)),
+        CubicSegment::from_line(Point::new(800.0, 540.0), Point::new(300.0, 540.0)),
+        CubicSegment::from_line(Point::new(300.0, 540.0), Point::new(300.0, 260.0)),
+        CubicSegment::from_line(Point::new(300.0, 260.0), Point::new(800.0, 260.0)),
+        CubicSegment::from_line(Point::new(800.0, 260.0), Point::new(800.0, 100.0)),
+        CubicSegment::from_line(Point::new(800.0, 100.0), Point::new(100.0, 100.0)),
+    ]);
+    let bay_island = rect_cw(420.0, 330.0, 680.0, 470.0);
+    let mut spine_hole = rect_cw(150.0, 300.0, 250.0, 500.0);
+    spine_hole.reverse();
+    let c_raw = RawOutline::new(
+        Some('匸'),
+        vec![c_shape, bay_island, spine_hole],
+        FillRule::NonZero,
+        Some(1000.0),
+    );
+    let c_report = audit_outline(&c_raw, None, &StyleStats::default(), &cfg, cfg.max_local_retries);
+    assert_eq!(c_report.metrics.outer_contour_count, 2);
+    assert_eq!(c_report.metrics.hole_contour_count, 1);
+    assert!(
+        !c_report.defects.iter().any(|d| d.kind == DefectKind::InvalidGeometry),
+        "unexpected InvalidGeometry on concave C-shape: {:?}",
+        c_report.defects
+    );
+}
+
+#[test]
 fn detects_optical_imbalance_and_sparse_ink_ratio() {
     // Tiny square shoved into the far bottom-left corner.
     let glyph = clean_glyph('口', &[(20.0, -90.0, 90.0, -20.0)]);

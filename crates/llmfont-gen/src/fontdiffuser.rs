@@ -5,10 +5,10 @@
 //! Default `llmfont-gen` builds completely exclude this module and its `llmfont-vec` dependency.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use llmfont_core::{CanonicalGlyph, GlyphProvenance, GrayBitmap};
-use llmfont_mlx::{eval_all, Array, CheckpointArchive, DType, TensorSource};
+use llmfont_mlx::{eval_all, Array, DType, OpenedTensorSource, TensorSource};
 use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use llmfont_vec::{GeometricConfig, GeometricVectorizer};
 use serde::{Deserialize, Serialize};
@@ -152,28 +152,51 @@ impl DpmSolverMultistepScheduler {
     }
 }
 
-/// Validate all 3 `FontDiffuser` `.pth` archives (`content_encoder`, `style_encoder`, `unet`)
-/// without loading tensors onto Metal/GPU.
-pub fn validate_fontdiffuser_checkpoints(
-    ckpt_dir: impl AsRef<Path>,
+fn resolve_fontdiffuser_part_path(dir: &Path, stem: &str) -> PathBuf {
+    let safetensors = dir.join(format!("{stem}.safetensors"));
+    if safetensors.is_file() {
+        safetensors
+    } else {
+        dir.join(format!("{stem}.pth"))
+    }
+}
+
+/// Validate all 3 `FontDiffuser` parts (`content_encoder`, `style_encoder`, `unet`) from
+/// explicit paths (`.safetensors` cache files or raw `.pth` checkpoints) without loading onto Metal/GPU.
+pub fn validate_fontdiffuser_part_paths(
+    content_encoder: impl AsRef<Path>,
+    style_encoder: impl AsRef<Path>,
+    unet: impl AsRef<Path>,
 ) -> GenResult<FontDiffuserWeightReport> {
-    let dir = ckpt_dir.as_ref();
-    let count_part = |file: &str, expected: usize| -> GenResult<usize> {
-        let path = dir.join(file);
-        let arch = CheckpointArchive::open(&path)?;
-        let n = arch.tensor_names().len();
+    let count_part = |label: &str, path: &Path, expected: usize| -> GenResult<usize> {
+        let src = OpenedTensorSource::open_path(path)?;
+        let n = src.tensor_names().len();
         if n != expected {
             return Err(GenError::WeightMismatch(format!(
-                "{file}: expected {expected} tensors, got {n}"
+                "{label} ({}): expected {expected} tensors, got {n}",
+                path.display()
             )));
         }
         Ok(n)
     };
     Ok(FontDiffuserWeightReport {
-        content_encoder_tensors: count_part("content_encoder.pth", 36)?,
-        style_encoder_tensors: count_part("style_encoder.pth", 62)?,
-        unet_tensors: count_part("unet.pth", 782)?,
+        content_encoder_tensors: count_part("content_encoder", content_encoder.as_ref(), 36)?,
+        style_encoder_tensors: count_part("style_encoder", style_encoder.as_ref(), 62)?,
+        unet_tensors: count_part("unet", unet.as_ref(), 782)?,
     })
+}
+
+/// Validate all 3 `FontDiffuser` archives in `ckpt_dir` (`{part}.safetensors` preferred,
+/// falling back to `{part}.pth`) without loading tensors onto Metal/GPU.
+pub fn validate_fontdiffuser_checkpoints(
+    ckpt_dir: impl AsRef<Path>,
+) -> GenResult<FontDiffuserWeightReport> {
+    let dir = ckpt_dir.as_ref();
+    validate_fontdiffuser_part_paths(
+        resolve_fontdiffuser_part_path(dir, "content_encoder"),
+        resolve_fontdiffuser_part_path(dir, "style_encoder"),
+        resolve_fontdiffuser_part_path(dir, "unet"),
+    )
 }
 
 fn load_tensor_nhwc(
@@ -733,23 +756,39 @@ pub struct FontDiffuser {
 }
 
 impl FontDiffuser {
-    /// Load official PyTorch `.pth` checkpoints (`content_encoder.pth`, `style_encoder.pth`, `unet.pth`)
-    /// via `llmfont_mlx::CheckpointArchive`, converting 4D conv weights NCHW -> NHWC.
-    pub fn from_checkpoint_dir(ckpt_dir: impl AsRef<Path>) -> GenResult<Self> {
-        let dir = ckpt_dir.as_ref();
+    /// Load `FontDiffuser` from three explicit part files (cached `.safetensors` produced by
+    /// `prepare`, or raw `.pth` checkpoints) via [`OpenedTensorSource::open_path`], converting
+    /// 4D conv weights NCHW -> NHWC unless a part sets metadata `layout == "nhwc"`.
+    pub fn from_part_paths(
+        content_encoder: impl AsRef<Path>,
+        style_encoder: impl AsRef<Path>,
+        unet: impl AsRef<Path>,
+    ) -> GenResult<Self> {
         let mut map = BTreeMap::new();
-        for (part, file) in [
-            ("content_encoder", "content_encoder.pth"),
-            ("style_encoder", "style_encoder.pth"),
-            ("unet", "unet.pth"),
+        for (part, path) in [
+            ("content_encoder", content_encoder.as_ref()),
+            ("style_encoder", style_encoder.as_ref()),
+            ("unet", unet.as_ref()),
         ] {
-            let mut arch = CheckpointArchive::open(dir.join(file))?;
-            for name in TensorSource::tensor_names(&arch) {
-                let arr = load_tensor_nhwc(&mut arch, &name, false)?;
+            let mut src = OpenedTensorSource::open_path(path)?;
+            let already_nhwc = src.metadata().get("layout").map(String::as_str) == Some("nhwc");
+            for name in src.tensor_names() {
+                let arr = load_tensor_nhwc(&mut src, &name, already_nhwc)?;
                 map.insert(format!("{part}.{name}"), arr);
             }
         }
         Self::from_weights(Weights { map })
+    }
+
+    /// Load `FontDiffuser` from a checkpoint directory (`{part}.safetensors` preferred,
+    /// falling back to `{part}.pth`) via [`OpenedTensorSource::open_path`].
+    pub fn from_checkpoint_dir(ckpt_dir: impl AsRef<Path>) -> GenResult<Self> {
+        let dir = ckpt_dir.as_ref();
+        Self::from_part_paths(
+            resolve_fontdiffuser_part_path(dir, "content_encoder"),
+            resolve_fontdiffuser_part_path(dir, "style_encoder"),
+            resolve_fontdiffuser_part_path(dir, "unet"),
+        )
     }
 
     /// Load a combined `FontDiffuser` source (transposing NCHW conv weights unless

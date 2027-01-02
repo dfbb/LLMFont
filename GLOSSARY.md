@@ -37,8 +37,12 @@ One of the 21,003 Chinese characters in the **Target Charset**, always populated
 _Avoid_: CJK char, ideograph
 
 **Fallback Symbol**:
-A non-Han character in the **Target Charset** (ASCII, digits, punctuation, kana, and typographic symbols) populated from open-source **Noto** base outlines matched in weight and metrics to the generated font.
+A non-Han character in the **Target Charset** (ASCII, digits, punctuation, kana, and typographic symbols) populated from open-source **Noto** base outlines optically scaled and Serif/Sans family-paired to match the generated font's metrics.
 _Avoid_: Non-Han glyph, punctuation fallback
+
+**Conditioning Session**:
+A workspace-scoped conditioning module that owns **Structural Skeleton** lookup, token-budget screening of **Sample Glyphs**, style metric aggregation, and once-per-character **Style Reference** and **Content Reference** resolution ahead of neural synthesis and caching.
+_Avoid_: Conditioning helper, ref manager, synth context
 
 ## Structure & Quality
 

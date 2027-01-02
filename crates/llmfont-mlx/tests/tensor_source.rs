@@ -331,3 +331,340 @@ fn safetensors_cache_verify_cached_validates_data_and_manifest_integrity() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn safetensors_cache_verify_cached_fast_uses_fingerprint_and_rejects_tampering() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = make_temp_dir("verify_cached_fast");
+    let ckpt_path = dir.join("model.ckpt");
+    build_ckpt_with_max_len(&ckpt_path, &[0.5, -1.25, 2.0, 3.5, 4.0, -5.75], 255);
+
+    let cache_dir = dir.join("cache");
+    let cache = SafetensorsCache::new(&cache_dir);
+    let created = cache.ensure_checkpoint_cached(&ckpt_path).unwrap();
+    assert!(!created.cache_hit);
+
+    // Full verify_cached always runs full SHA-256 (fast_path_hit == false).
+    let full = cache.verify_cached(&created.cache_key).unwrap();
+    assert!(!full.fast_path_hit);
+
+    // verify_cached_fast hits the O(1) fingerprint fast path right after cache creation.
+    let fast = cache.verify_cached_fast(&created.cache_key).unwrap();
+    assert!(fast.fast_path_hit);
+    assert_eq!(fast.path, created.path);
+    assert_eq!(fast.cache_key, created.cache_key);
+    assert_eq!(fast.cache_sha256, full.cache_sha256);
+    assert_eq!(fast.byte_len, full.byte_len);
+    assert_eq!(fast.tensor_count, 1);
+
+    // Path traversal rejected.
+    assert!(matches!(
+        cache.verify_cached_fast("../escape"),
+        Err(MlxError::PickleSecurity(_))
+    ));
+
+    // Legacy schema v2 manifest (no fingerprint) falls back to full SHA-256 and refreshes manifest.
+    let meta_path = cache_dir.join(format!("{}.meta.json", created.cache_key));
+    let v2_legacy = serde_json::json!({
+        "schema_version": 2,
+        "source_hash": full.cache_key,
+        "cache_sha256": full.cache_sha256,
+        "byte_len": full.byte_len,
+        "tensor_count": full.tensor_count,
+    });
+    fs::write(&meta_path, serde_json::to_vec(&v2_legacy).unwrap()).unwrap();
+    let migrated = cache.verify_cached_fast(&created.cache_key).unwrap();
+    assert!(!migrated.fast_path_hit);
+    let after_migration = cache.verify_cached_fast(&created.cache_key).unwrap();
+    assert!(after_migration.fast_path_hit);
+
+    // Changing mtime without altering contents forces full SHA-256 fallback and refreshes fingerprint.
+    let shifted_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    File::open(&created.path)
+        .unwrap()
+        .set_modified(shifted_time)
+        .unwrap();
+    let after_touch = cache.verify_cached_fast(&created.cache_key).unwrap();
+    assert!(!after_touch.fast_path_hit);
+    let after_refresh = cache.verify_cached_fast(&created.cache_key).unwrap();
+    assert!(after_refresh.fast_path_hit);
+
+    // Any .meta.json tampering must fail immediately (never silently pass).
+    let valid_meta = fs::read(&meta_path).unwrap();
+    let mutate_and_assert_err = |mutate: &dyn Fn(&mut serde_json::Value)| {
+        let mut val: serde_json::Value = serde_json::from_slice(&valid_meta).unwrap();
+        mutate(&mut val);
+        fs::write(&meta_path, serde_json::to_vec(&val).unwrap()).unwrap();
+        assert!(
+            matches!(
+                cache.verify_cached_fast(&created.cache_key),
+                Err(MlxError::Safetensors(_))
+            ),
+            "tampered meta should be rejected: {val}"
+        );
+    };
+    mutate_and_assert_err(&|v| v["schema_version"] = serde_json::json!(1));
+    mutate_and_assert_err(&|v| {
+        v.as_object_mut().unwrap().remove("schema_version");
+    });
+    mutate_and_assert_err(&|v| v["source_hash"] = serde_json::json!("f".repeat(64)));
+    mutate_and_assert_err(&|v| v["cache_sha256"] = serde_json::json!("not-hex"));
+    mutate_and_assert_err(&|v| v["cache_sha256"] = serde_json::json!("0".repeat(64)));
+    mutate_and_assert_err(&|v| v["byte_len"] = serde_json::json!(full.byte_len + 1));
+    mutate_and_assert_err(&|v| v["tensor_count"] = serde_json::json!(2));
+
+    fs::write(&meta_path, b"{corrupt").unwrap();
+    assert!(cache.verify_cached_fast(&created.cache_key).is_err());
+
+    // Restore valid manifest, then tamper .safetensors header, size, and payload.
+    fs::write(&meta_path, &valid_meta).unwrap();
+    let orig_data = fs::read(&created.path).unwrap();
+
+    let mut bad_header = orig_data.clone();
+    bad_header[8] = b'!';
+    fs::write(&created.path, &bad_header).unwrap();
+    assert!(matches!(
+        cache.verify_cached_fast(&created.cache_key),
+        Err(MlxError::Safetensors(_))
+    ));
+
+    let mut truncated = orig_data.clone();
+    truncated.pop();
+    fs::write(&created.path, &truncated).unwrap();
+    assert!(matches!(
+        cache.verify_cached_fast(&created.cache_key),
+        Err(MlxError::Safetensors(_))
+    ));
+
+    let mut bad_payload = orig_data;
+    let last = bad_payload.len() - 1;
+    bad_payload[last] ^= 0xFF;
+    fs::write(&created.path, &bad_payload).unwrap();
+    assert!(matches!(
+        cache.verify_cached_fast(&created.cache_key),
+        Err(MlxError::Safetensors(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_safetensors_asset_fast_handles_sharded_and_single_preflight() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use llmfont_mlx::{compute_asset_hash, verify_safetensors_asset_fast};
+
+    let dir = make_temp_dir("asset_fast");
+    let shard_dir = dir.join("sharded");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let shard1 = shard_dir.join("model-00001-of-00002.safetensors");
+    let shard2 = shard_dir.join("model-00002-of-00002.safetensors");
+    let a_bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = [3.0f32, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    write_safetensors_atomic(
+        &shard1,
+        &[SafetensorsTensorWrite {
+            name: "a",
+            dtype: DType::Float32,
+            shape: &[2],
+            bytes: &a_bytes,
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    write_safetensors_atomic(
+        &shard2,
+        &[SafetensorsTensorWrite {
+            name: "b",
+            dtype: DType::Float32,
+            shape: &[2],
+            bytes: &b_bytes,
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    fs::write(
+        shard_dir.join("model.safetensors.index.json"),
+        serde_json::json!({
+            "weight_map": {
+                "a": "model-00001-of-00002.safetensors",
+                "b": "model-00002-of-00002.safetensors"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // First preflight (no stored fingerprint or hash) runs full SHA-256.
+    let initial = verify_safetensors_asset_fast(&shard_dir, None, None).unwrap();
+    assert!(!initial.fast_path_hit);
+    assert_eq!(initial.metadata.shard_count, 2);
+    assert_eq!(initial.metadata.tensor_count, 2);
+    let expected_sha = compute_asset_hash(&shard_dir).unwrap();
+    assert_eq!(initial.sha256.as_deref(), Some(expected_sha.as_str()));
+
+    // Matching fingerprint + expected hash hits O(1) fast path and echoes hash.
+    let fast_with_sha =
+        verify_safetensors_asset_fast(&shard_dir, Some(&expected_sha), Some(&initial.fingerprint))
+            .unwrap();
+    assert!(fast_with_sha.fast_path_hit);
+    assert_eq!(fast_with_sha.sha256.as_deref(), Some(expected_sha.as_str()));
+
+    // Matching fingerprint without expected hash also hits fast path and leaves sha256 = None.
+    let fast_no_sha =
+        verify_safetensors_asset_fast(&shard_dir, None, Some(&initial.fingerprint)).unwrap();
+    assert!(fast_no_sha.fast_path_hit);
+    assert!(fast_no_sha.sha256.is_none());
+
+    // Malformed expected SHA-256 fails immediately even when fingerprint matches.
+    assert!(matches!(
+        verify_safetensors_asset_fast(&shard_dir, Some("not-a-sha"), Some(&initial.fingerprint)),
+        Err(MlxError::Safetensors(_))
+    ));
+
+    // Stale fingerprint (mtime bumped) falls back to full SHA-256.
+    File::open(&shard1)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_123))
+        .unwrap();
+    let fallback =
+        verify_safetensors_asset_fast(&shard_dir, Some(&expected_sha), Some(&initial.fingerprint))
+            .unwrap();
+    assert!(!fallback.fast_path_hit);
+    assert_eq!(fallback.sha256.as_deref(), Some(expected_sha.as_str()));
+
+    // Wrong expected SHA-256 fails on fallback.
+    let wrong_sha = "0".repeat(64);
+    assert!(matches!(
+        verify_safetensors_asset_fast(&shard_dir, Some(&wrong_sha), Some(&initial.fingerprint)),
+        Err(MlxError::Safetensors(_))
+    ));
+
+    // Single-file asset upgrade path (expected_sha256 = None) returns the new hash after content change.
+    let single_initial = verify_safetensors_asset_fast(&shard1, None, None).unwrap();
+    assert!(!single_initial.fast_path_hit);
+    let single_fast =
+        verify_safetensors_asset_fast(&shard1, None, Some(&single_initial.fingerprint)).unwrap();
+    assert!(single_fast.fast_path_hit);
+    let new_bytes: Vec<u8> = [9.0f32, 10.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    write_safetensors_atomic(
+        &shard1,
+        &[SafetensorsTensorWrite {
+            name: "a",
+            dtype: DType::Float32,
+            shape: &[2],
+            bytes: &new_bytes,
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let upgraded =
+        verify_safetensors_asset_fast(&shard1, None, Some(&single_initial.fingerprint)).unwrap();
+    assert!(!upgraded.fast_path_hit);
+    assert_ne!(upgraded.sha256, single_initial.sha256);
+    assert_eq!(upgraded.sha256.as_deref(), Some(compute_asset_hash(&shard1).unwrap().as_str()));
+
+    // Missing shard fails even when old fingerprint is provided.
+    fs::remove_file(&shard2).unwrap();
+    assert!(verify_safetensors_asset_fast(&shard_dir, Some(&expected_sha), Some(&fallback.fingerprint)).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opened_tensor_source_open_path_dispatches_all_supported_formats() {
+    use llmfont_mlx::OpenedTensorSource;
+
+    let dir = make_temp_dir("open_path");
+    let values = [0.5f32, -1.25, 2.0, 3.5, 4.0, -5.75];
+
+    // 1. .ckpt
+    let ckpt_path = dir.join("model.ckpt");
+    build_ckpt_with_max_len(&ckpt_path, &values, 255);
+    let mut from_ckpt = OpenedTensorSource::open_path(&ckpt_path).unwrap();
+    assert_common_contract(&mut from_ckpt, &values);
+
+    // 2. .PTH (uppercase extension)
+    let pth_path = dir.join("model.PTH");
+    fs::copy(&ckpt_path, &pth_path).unwrap();
+    let mut from_pth = OpenedTensorSource::open_path(&pth_path).unwrap();
+    assert_common_contract(&mut from_pth, &values);
+
+    // 3. single .safetensors
+    let st_path = dir.join("model.safetensors");
+    CheckpointArchive::open(&ckpt_path)
+        .unwrap()
+        .convert_to_safetensors(&st_path)
+        .unwrap();
+    let mut from_st = OpenedTensorSource::open_path(&st_path).unwrap();
+    assert_common_contract(&mut from_st, &values);
+
+    // 4. sharded directory and explicit .safetensors.index.json
+    let shard_dir = dir.join("sharded");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let shard1 = shard_dir.join("model-00001-of-00002.safetensors");
+    let shard2 = shard_dir.join("model-00002-of-00002.safetensors");
+    let a_bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = [3i32, -4].iter().flat_map(|v| v.to_le_bytes()).collect();
+    write_safetensors_atomic(
+        &shard1,
+        &[SafetensorsTensorWrite {
+            name: "a",
+            dtype: DType::Float32,
+            shape: &[2],
+            bytes: &a_bytes,
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    write_safetensors_atomic(
+        &shard2,
+        &[SafetensorsTensorWrite {
+            name: "b",
+            dtype: DType::Int32,
+            shape: &[2],
+            bytes: &b_bytes,
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let index_path = shard_dir.join("model.safetensors.index.json");
+    fs::write(
+        &index_path,
+        serde_json::json!({
+            "metadata": {"model_kind": "sharded_open_path"},
+            "weight_map": {
+                "a": "model-00001-of-00002.safetensors",
+                "b": "model-00002-of-00002.safetensors"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut from_dir = OpenedTensorSource::open_path(&shard_dir).unwrap();
+    assert_eq!(from_dir.tensor_names(), vec!["a", "b"]);
+    assert_eq!(
+        from_dir.metadata().get("model_kind").map(String::as_str),
+        Some("sharded_open_path")
+    );
+    assert_eq!(from_dir.read_tensor_f32("a").unwrap(), vec![1.0, 2.0]);
+    assert_eq!(from_dir.read_tensor_f32("b").unwrap(), vec![3.0, -4.0]);
+
+    let mut from_index = OpenedTensorSource::open_path(&index_path).unwrap();
+    assert_eq!(from_index.tensor_names(), vec!["a", "b"]);
+    assert_eq!(from_index.read_tensor_f32("b").unwrap(), vec![3.0, -4.0]);
+
+    // 5. Unsupported extension and empty directory rejected.
+    let txt_path = dir.join("notes.txt");
+    fs::write(&txt_path, b"not weights").unwrap();
+    assert!(matches!(
+        OpenedTensorSource::open_path(&txt_path),
+        Err(MlxError::InvalidArgument(_))
+    ));
+    let empty_dir = dir.join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    assert!(OpenedTensorSource::open_path(&empty_dir).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

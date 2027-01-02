@@ -35,7 +35,7 @@ impl Default for PreprocessConfig {
 }
 
 impl PreprocessConfig {
-    fn validate(&self) -> ImgResult<()> {
+    pub(crate) fn validate(&self) -> ImgResult<()> {
         if self.output_size < 16 || self.output_size > 2048 {
             return Err(ImgError::InvalidConfig(format!(
                 "output_size must be in 16..=2048, got {}",

@@ -4,6 +4,7 @@
 
 pub mod codec;
 pub mod compress;
+pub mod conditioning;
 pub mod error;
 pub mod fallback;
 pub mod flow;
@@ -24,10 +25,14 @@ pub use compress::{
     compress_glyph_for_vae, compress_outline_for_vae, outlines_preserve_topology,
     CompressionConfig, CompressionOutcome,
 };
+pub use conditioning::{
+    can_fit_glyph_in_budget, screen_style_candidates, ConditioningConfig, ConditioningSession,
+    ResolvedConditioning, SynthesisParams,
+};
 pub use error::{GenError, GenResult};
 pub use fallback::{
     apply_resampling_directive, reassemble_from_components, render_calibrated_brush_fallback,
-    FlowRepairEngine, RepairDirective,
+    RepairDirective,
 };
 pub use flow::{
     mix64_seed, sincos_1d_pos_embed, timestep_sinusoidal_embedding, FlowConfig,
@@ -43,8 +48,8 @@ pub use references::{
     SelectedStyleReference, StyleReferenceCandidate, NUM_REFERENCES,
 };
 pub use synthesizer::{
-    load_noto_sc_faces, resolve_component_conditioning, stage3_overflow_fallback,
-    FlowVecFontSynthesizer, MissingGlyphSynthesizer, SynthesisOutcome, SynthesizerConditioning,
+    resolve_component_conditioning, stage3_overflow_fallback, FlowVecFontSynthesizer,
+    MissingGlyphSynthesizer, StyleMuCacheStats, SynthesisOutcome,
 };
 #[cfg(feature = "fontdiffuser")]
 pub use synthesizer::FontDiffuserSynthesizer;

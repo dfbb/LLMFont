@@ -350,6 +350,18 @@ fn noto_bundle_supports_optional_math_slot_and_hints_when_u2252_missing() {
         NotoFontSlot::Math
     );
 
+    assert!(bundle_five.font(NotoFontSlot::Math).is_none());
+    assert!(bundle_six.font(NotoFontSlot::Math).is_some());
+    for slot in NotoFontSlot::REQUIRED {
+        assert!(bundle_five.font(slot).is_some(), "missing required slot {slot:?}");
+        assert!(bundle_six.font(slot).is_some(), "missing required slot {slot:?}");
+    }
+    assert!(bundle_six.serif_sc().is_some());
+    assert!(bundle_six.sans_sc().is_some());
+    assert!(bundle_six.serif_sc().unwrap().has_char('A'));
+    assert!(bundle_six.sans_sc().unwrap().has_char('A'));
+    assert!(bundle_six.font(NotoFontSlot::Math).unwrap().has_char('\u{2252}'));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,9 +27,8 @@ use write_fonts::FontBuilder;
 use crate::cu2qu::{convert_glyph_to_quad, QuadContour};
 use crate::error::{TtfError, TtfResult};
 use crate::noto::{FallbackGlyphSource, NotoBundle, StylePairing, TargetStyleMetrics};
-use crate::verify::{
-    verify_ttf_bytes, verify_ttf_file, ReadbackExpectations, ReadbackReport, READBACK_CU2QU_SLACK,
-};
+use crate::quantized_outline::READBACK_CU2QU_SLACK;
+use crate::verify::{verify_ttf_bytes, verify_ttf_file, ReadbackExpectations, ReadbackReport};
 
 static TMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -422,6 +421,7 @@ fn compile_inner(
 
     let mut space_codepoints = Vec::new();
     let mut non_space_codepoints = Vec::new();
+    let mut proven_quads = options.verify_readback.then(HashMap::new);
     let mut has_ascii = false;
     let mut has_cjk = false;
     let mut has_plane2 = false;
@@ -465,6 +465,9 @@ fn compile_inner(
             let qg = convert_glyph_to_quad(glyph, options.cu2qu_max_error)?;
             max_cu2qu_error = max_cu2qu_error.max(qg.max_error);
             let sg = simple_glyph_from_quad_contours(&qg.contours)?;
+            if let Some(ref mut map) = proven_quads {
+                map.insert(ch, qg);
+            }
             let pts: usize = sg.contours.iter().map(|c| c.len()).sum();
             max_points = max_points.max(pts);
             max_contours = max_contours.max(sg.contours.len());
@@ -697,6 +700,7 @@ fn compile_inner(
             sample_iou_threshold: options.sample_iou_threshold,
             sample_raster_size: options.sample_raster_size,
             check_winding_and_intersections: true,
+            proven_quads,
         };
         let verified = match tmp_path.as_deref() {
             Some(tmp) => verify_ttf_file(tmp, &expectations),

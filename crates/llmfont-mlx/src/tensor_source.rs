@@ -1,11 +1,12 @@
 //! Unified read-only tensor source interface across `.ckpt`, `.safetensors`, and in-memory maps.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use half::{bf16, f16};
 
 use crate::safetensors_io::checked_nbytes;
-use crate::{Array, DType, Device, MlxError, MlxResult, TensorMeta};
+use crate::{Array, CheckpointArchive, DType, Device, MlxError, MlxResult, SafetensorsAsset, TensorMeta};
 
 /// Uniform read-only weight source abstracting `.ckpt`/`.pth` archives, single or sharded
 /// `.safetensors` assets, and in-memory test fixtures.
@@ -95,6 +96,96 @@ pub(crate) fn decode_tensor_to_f32(bytes: &[u8], dtype: DType) -> MlxResult<Vec<
             expected: DType::Float32,
             actual: other,
         }),
+    }
+}
+
+/// Concrete [`TensorSource`] returned by [`OpenedTensorSource::open_path`], dispatching
+/// across single `.safetensors` files, sharded directories / `.index.json` indices, and
+/// `.ckpt`/`.pth` pure-Rust ZIP+Pickle archives.
+pub enum OpenedTensorSource {
+    Safetensors(SafetensorsAsset),
+    Checkpoint(Box<CheckpointArchive>),
+}
+
+impl OpenedTensorSource {
+    /// Opens a tensor source from `path`, automatically recognizing sharded directories
+    /// (`model.safetensors.index.json` or `model.safetensors`), explicit `*.index.json` indices,
+    /// single `.safetensors` files, and `.ckpt`/`.pth` checkpoints (case-insensitive extensions).
+    pub fn open_path(path: impl AsRef<Path>) -> MlxResult<Self> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            return SafetensorsAsset::open(path).map(Self::Safetensors);
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".index.json"))
+        {
+            return SafetensorsAsset::open(path).map(Self::Safetensors);
+        }
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("ckpt") || ext.eq_ignore_ascii_case("pth") => {
+                CheckpointArchive::open(path).map(|c| Self::Checkpoint(Box::new(c)))
+            }
+            Some(ext) if ext.eq_ignore_ascii_case("safetensors") => {
+                SafetensorsAsset::open(path).map(Self::Safetensors)
+            }
+            _ => Err(MlxError::InvalidArgument(format!(
+                "unsupported tensor source path {}: expected .safetensors, .index.json, sharded directory, .ckpt, or .pth",
+                path.display()
+            ))),
+        }
+    }
+}
+
+impl TensorSource for OpenedTensorSource {
+    fn tensor_names(&self) -> Vec<String> {
+        match self {
+            Self::Safetensors(s) => TensorSource::tensor_names(s),
+            Self::Checkpoint(c) => TensorSource::tensor_names(c.as_ref()),
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Safetensors(s) => TensorSource::contains(s, name),
+            Self::Checkpoint(c) => TensorSource::contains(c.as_ref(), name),
+        }
+    }
+
+    fn tensor_info(&self, name: &str) -> MlxResult<TensorMeta> {
+        match self {
+            Self::Safetensors(s) => TensorSource::tensor_info(s, name),
+            Self::Checkpoint(c) => TensorSource::tensor_info(c.as_ref(), name),
+        }
+    }
+
+    fn metadata(&self) -> &BTreeMap<String, String> {
+        match self {
+            Self::Safetensors(s) => TensorSource::metadata(s),
+            Self::Checkpoint(c) => TensorSource::metadata(c.as_ref()),
+        }
+    }
+
+    fn read_tensor_bytes(&mut self, name: &str) -> MlxResult<Vec<u8>> {
+        match self {
+            Self::Safetensors(s) => TensorSource::read_tensor_bytes(s, name),
+            Self::Checkpoint(c) => TensorSource::read_tensor_bytes(c.as_mut(), name),
+        }
+    }
+
+    fn read_tensor_f32(&mut self, name: &str) -> MlxResult<Vec<f32>> {
+        match self {
+            Self::Safetensors(s) => TensorSource::read_tensor_f32(s, name),
+            Self::Checkpoint(c) => TensorSource::read_tensor_f32(c.as_mut(), name),
+        }
+    }
+
+    fn load_tensor(&mut self, name: &str, device: &Device) -> MlxResult<Array> {
+        match self {
+            Self::Safetensors(s) => TensorSource::load_tensor(s, name, device),
+            Self::Checkpoint(c) => TensorSource::load_tensor(c.as_mut(), name, device),
+        }
     }
 }
 

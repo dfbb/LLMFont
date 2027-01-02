@@ -1,132 +1,20 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{build_synthetic_ttf, create_staged_noto_dir, sha256_hex};
 use llmfont_cli::{
     prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle,
     verify_offline_preflight_for_mode, AssetFetcher, CliError, ModelPaths, NotoPinManifest,
     NotoPinPackage, WorkspaceOverrides, WorkspaceSession,
 };
-use llmfont_core::{
-    CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point, TargetCharset,
-};
+use llmfont_core::TargetCharset;
 use llmfont_kage::GlyphStandard;
 use llmfont_mlx::{write_safetensors_atomic, DType, SafetensorsTensorWrite};
-use llmfont_ttf::{compile_ttf_subset, CompileOptions, NotoFontSlot, StylePairing};
-use sha2::{Digest, Sha256};
+use llmfont_ttf::{NotoFontSlot, StylePairing};
 use tempfile::tempdir;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn rect_glyph_for_charset(ch: char, charset: &TargetCharset, adv: f64) -> CanonicalGlyph {
-    if charset.is_space(ch) {
-        return CanonicalGlyph::try_new_for_charset(
-            ch,
-            Vec::new(),
-            adv,
-            GlyphProvenance::NotoFallback,
-            charset,
-        )
-        .unwrap();
-    }
-    let segs = vec![
-        CubicSegment::from_line(Point::new(100.0, 50.0), Point::new(100.0, 650.0)),
-        CubicSegment::from_line(Point::new(100.0, 650.0), Point::new(400.0, 650.0)),
-        CubicSegment::from_line(Point::new(400.0, 650.0), Point::new(400.0, 50.0)),
-        CubicSegment::from_line(Point::new(400.0, 50.0), Point::new(100.0, 50.0)),
-    ];
-    CanonicalGlyph::try_new_for_charset(
-        ch,
-        vec![CubicContour::new(segs)],
-        adv,
-        GlyphProvenance::NotoFallback,
-        charset,
-    )
-    .unwrap()
-}
-
-fn build_synthetic_ttf(chars: &[char], charset: &TargetCharset) -> Vec<u8> {
-    let glyphs: Vec<CanonicalGlyph> = chars
-        .iter()
-        .map(|&ch| {
-            let adv = if ch.is_ascii() { 500.0 } else { 1000.0 };
-            rect_glyph_for_charset(ch, charset, adv)
-        })
-        .collect();
-    let opts = CompileOptions {
-        include_legacy_pua_aliases: false,
-        verify_readback: false,
-        ..CompileOptions::default()
-    };
-    compile_ttf_subset(&glyphs, charset, &opts).unwrap().bytes
-}
-
-fn create_staged_noto_dir(dir: &Path, charset: &TargetCharset, drop_symbol: Option<char>) -> NotoPinManifest {
-    fs::create_dir_all(dir).unwrap();
-    let mut cjk = Vec::new();
-    let mut latin = Vec::new();
-    let mut symbols = Vec::new();
-    for &ch in charset.fallback_chars() {
-        if drop_symbol == Some(ch) {
-            continue;
-        }
-        let cp = ch as u32;
-        if cp <= 0x04FF || ch == ' ' {
-            latin.push(ch);
-        } else if (0x2460..=0x25FF).contains(&cp) || ch == '\u{20AC}' {
-            symbols.push(ch);
-        } else {
-            cjk.push(ch);
-        }
-    }
-
-    let specs = [
-        (NotoFontSlot::SerifSc, "NotoSerifSC-Regular.ttf", &cjk),
-        (NotoFontSlot::SansSc, "NotoSansSC-Regular.ttf", &cjk),
-        (NotoFontSlot::Serif, "NotoSerif-Regular.ttf", &latin),
-        (NotoFontSlot::Sans, "NotoSans-Regular.ttf", &latin),
-        (NotoFontSlot::Symbols, "NotoSansSymbols-Regular.ttf", &symbols),
-    ];
-
-    let ofl_text = b"SIL Open Font License 1.1 (OFL-1.1)\n";
-    fs::write(dir.join("OFL.txt"), ofl_text).unwrap();
-
-    let mut packages = BTreeMap::new();
-    for (slot, filename, chars) in specs {
-        let bytes = build_synthetic_ttf(chars, charset);
-        fs::write(dir.join(filename), &bytes).unwrap();
-        packages.insert(
-            slot.manifest_key().to_string(),
-            NotoPinPackage {
-                version: "2.004".into(),
-                license: "OFL-1.1".into(),
-                sha256: sha256_hex(&bytes),
-                url: Some(format!("https://example.invalid/fonts/{filename}")),
-                ofl_notice: Some("OFL.txt".into()),
-            },
-        );
-    }
-
-    let manifest = NotoPinManifest {
-        slots: llmfont_ttf::NotoPinManifest {
-            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
-            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
-            serif: Some("NotoSerif-Regular.ttf".into()),
-            sans: Some("NotoSans-Regular.ttf".into()),
-            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
-            math: None,
-        },
-        packages,
-    };
-    fs::write(
-        dir.join("noto-manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    manifest
-}
 
 fn proto2(body: &[u8]) -> Vec<u8> {
     let mut out = vec![0x80, 0x02];
@@ -356,7 +244,7 @@ fn prepare_offline_stages_verified_noto_and_rejects_tamper_license_or_missing_co
     let charset = TargetCharset::standard().unwrap();
     let work = tmp.path().join("work");
     let staged = tmp.path().join("staged-noto");
-    create_staged_noto_dir(&staged, &charset, None);
+    create_staged_noto_dir(&staged, &charset, None, true);
 
     let mut store = WorkspaceSession::open_writer(&work, ws_overrides()).unwrap();
     let report = prepare_noto_bundle(
@@ -375,7 +263,7 @@ fn prepare_offline_stages_verified_noto_and_rejects_tamper_license_or_missing_co
 
     // Tampered font file MUST fail SHA-256 verification.
     let bad_dir = tmp.path().join("tampered");
-    create_staged_noto_dir(&bad_dir, &charset, None);
+    create_staged_noto_dir(&bad_dir, &charset, None, true);
     let mut bytes = fs::read(bad_dir.join("NotoSansSymbols-Regular.ttf")).unwrap();
     bytes[0] ^= 0xFF;
     fs::write(bad_dir.join("NotoSansSymbols-Regular.ttf"), bytes).unwrap();
@@ -393,7 +281,7 @@ fn prepare_offline_stages_verified_noto_and_rejects_tamper_license_or_missing_co
 
     // Non-OFL-1.1 license MUST be rejected.
     let bad_lic_dir = tmp.path().join("bad-lic");
-    let mut lic_manifest = create_staged_noto_dir(&bad_lic_dir, &charset, None);
+    let mut lic_manifest = create_staged_noto_dir(&bad_lic_dir, &charset, None, true);
     lic_manifest.packages.get_mut("symbols").unwrap().license = "CC-BY-NC-4.0".into();
     fs::write(
         bad_lic_dir.join("noto-manifest.json"),
@@ -414,7 +302,7 @@ fn prepare_offline_stages_verified_noto_and_rejects_tamper_license_or_missing_co
 
     // Missing Fallback Symbol cmap coverage MUST fail before compute begins.
     let missing_sym_dir = tmp.path().join("missing-sym");
-    create_staged_noto_dir(&missing_sym_dir, &charset, Some('A'));
+    create_staged_noto_dir(&missing_sym_dir, &charset, Some('A'), true);
     let err = prepare_noto_bundle(
         &mut store,
         Some(&missing_sym_dir),
@@ -447,7 +335,7 @@ fn prepare_glyphwiki_models_exclude_fontdiffuser_and_offline_preflight_checks_al
     let charset = TargetCharset::standard().unwrap();
     let work = tmp.path().join("work");
     let staged_noto = tmp.path().join("staged-noto");
-    create_staged_noto_dir(&staged_noto, &charset, None);
+    create_staged_noto_dir(&staged_noto, &charset, None, true);
     let (gw_newest, gw_all) = build_full_han_glyphwiki_dumps(&tmp.path().join("gw"), &charset, false);
     let ckpt_path = tmp.path().join("models/flowvecfont/model.ckpt");
     fs::create_dir_all(ckpt_path.parent().unwrap()).unwrap();

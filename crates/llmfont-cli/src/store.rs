@@ -307,6 +307,15 @@ pub struct SampleOutcomeCommit {
     pub warnings: Vec<String>,
 }
 
+/// One Stage 1 preprocessing failure group staged for atomic `FallbackToMissing` commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSampleCommit {
+    pub ch: char,
+    pub input_hash: String,
+    pub reason: String,
+    pub model_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub total_han: usize,
@@ -687,59 +696,28 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Persist sample audit warnings for a confirmed Sample Glyph so resumed reports keep them.
-    pub fn persist_sample_warnings(&mut self, ch: char, warnings: &[String]) -> CliResult<()> {
-        self.ensure_writable()?;
-        let json = if warnings.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(warnings)?)
-        };
-        self.conn.execute(
-            "UPDATE glyph_checkpoints SET warnings_json = ?1, updated_at = ?2 WHERE codepoint = ?3",
-            params![json, now_unix(), ch as u32],
-        )?;
-        Ok(())
-    }
-
-    /// Persist sample audit warnings for multiple Sample Glyphs in one atomic transaction.
-    pub fn persist_sample_warnings_batch(&mut self, items: &[(char, Vec<String>)]) -> CliResult<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        self.ensure_writable()?;
-        let now = now_unix();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (ch, warnings) in items {
-            let json = if warnings.is_empty() {
-                None
-            } else {
-                Some(serde_json::to_string(warnings)?)
-            };
-            tx.execute(
-                "UPDATE glyph_checkpoints SET warnings_json = ?1, updated_at = ?2 WHERE codepoint = ?3",
-                params![json, now, *ch as u32],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Commit a batch of Stage 1 extraction outcomes atomically: writes content-addressed
-    /// glyph artifacts to disk first, then commits all SQLite state transitions in ONE transaction.
-    pub fn commit_sample_outcomes_batch(
+    /// Atomically commit Stage 1 preprocessing failures, extracted sample outcomes (with merged
+    /// final warnings already computed), and any extra manifest warnings on reused accepted
+    /// samples inside ONE SQLite `IMMEDIATE` transaction.
+    pub fn commit_stage1_atomic(
         &mut self,
         cache: &ContentAddressedCache,
-        items: &[SampleOutcomeCommit],
+        charset: &TargetCharset,
+        failed_groups: &[FailedSampleCommit],
+        outcomes: &[SampleOutcomeCommit],
+        reused_warning_updates: &[(char, Vec<String>)],
     ) -> CliResult<Vec<(char, Option<CanonicalGlyph>)>> {
-        if items.is_empty() {
+        if failed_groups.is_empty() && outcomes.is_empty() && reused_warning_updates.is_empty() {
             return Ok(Vec::new());
         }
         self.ensure_writable()?;
+        for failed in failed_groups {
+            ensure_han(failed.ch, charset)?;
+        }
 
-        // Persist content-addressed blobs outside the SQLite write transaction.
-        let mut staged: Vec<Option<(String, usize, String)>> = Vec::with_capacity(items.len());
-        for item in items {
+        // Persist content-addressed blobs strictly outside the SQLite write transaction.
+        let mut staged: Vec<Option<(String, usize, String)>> = Vec::with_capacity(outcomes.len());
+        for item in outcomes {
             match &item.outcome {
                 llmfont_vec::SampleExtractionOutcome::Accepted(sample) => {
                     let bytes = serde_json::to_vec(&sample.glyph)?;
@@ -754,9 +732,130 @@ impl WorkspaceStore {
         }
 
         let now = now_unix();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut out = Vec::with_capacity(items.len());
-        for (item, blob) in items.iter().zip(staged) {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let std_str: Option<String> = if failed_groups.is_empty() {
+            None
+        } else {
+            Some(
+                tx.query_row(
+                    "SELECT value FROM workspace_config WHERE key = 'glyph_standard'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    CliError::Input("missing glyph_standard in workspace config".into())
+                })?,
+            )
+        };
+        let rule_ver: String = if failed_groups.is_empty() {
+            String::new()
+        } else {
+            tx.query_row(
+                "SELECT value FROM workspace_config WHERE key = 'common_rule_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default()
+        };
+        let alg_ver: String = if failed_groups.is_empty() {
+            String::new()
+        } else {
+            tx.query_row(
+                "SELECT value FROM workspace_config WHERE key = 'algorithm_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default()
+        };
+
+        for failed in failed_groups {
+            let cp = failed.ch as u32;
+            let existing: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT path, stage, input_hash FROM glyph_checkpoints WHERE codepoint = ?1",
+                    params![cp],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let needs_record = match &existing {
+                None => true,
+                Some((_, stage_str, input_hash)) => {
+                    input_hash.as_deref() != Some(failed.input_hash.as_str())
+                        || GlyphStage::from_db(stage_str)? == GlyphStage::Pending
+                }
+            };
+            if !needs_record {
+                continue;
+            }
+            if existing.is_none() {
+                tx.execute(
+                    "INSERT INTO glyph_checkpoints (
+                        codepoint, path, stage, last_stable_stage, in_progress,
+                        input_hash, model_hash, glyph_standard, common_rule_version, algorithm_version, updated_at
+                    ) VALUES (?1, 'sample', 'pending', 'pending', 0, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        cp,
+                        failed.input_hash,
+                        failed.model_id,
+                        std_str.as_deref().unwrap_or_default(),
+                        rule_ver,
+                        alg_ver,
+                        now
+                    ],
+                )?;
+            } else {
+                invalidate_subtree_tx(
+                    &tx,
+                    failed.ch,
+                    Some(GlyphPath::Sample),
+                    "sample image replaced",
+                    now,
+                )?;
+                tx.execute(
+                    "UPDATE glyph_checkpoints SET input_hash = ?1, updated_at = ?2 WHERE codepoint = ?3",
+                    params![failed.input_hash, now, cp],
+                )?;
+            }
+            let (path_str, from_str): (String, String) = tx.query_row(
+                "SELECT path, stage FROM glyph_checkpoints WHERE codepoint = ?1",
+                params![cp],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let path = GlyphPath::from_db(&path_str)?;
+            let from = GlyphStage::from_db(&from_str)?;
+            if !is_valid_transition(path, from, GlyphStage::SampleExtracted) {
+                return Err(CliError::InvalidTransition {
+                    codepoint: cp,
+                    path,
+                    from,
+                    to: GlyphStage::SampleExtracted,
+                });
+            }
+            if !is_valid_transition(path, GlyphStage::SampleExtracted, GlyphStage::FallbackToMissing) {
+                return Err(CliError::InvalidTransition {
+                    codepoint: cp,
+                    path,
+                    from: GlyphStage::SampleExtracted,
+                    to: GlyphStage::FallbackToMissing,
+                });
+            }
+            tx.execute(
+                "UPDATE glyph_checkpoints
+                 SET path = 'missing', stage = 'fallback_to_missing',
+                     last_stable_stage = 'fallback_to_missing', in_progress = 0,
+                     error_message = ?1, updated_at = ?2
+                 WHERE codepoint = ?3",
+                params![failed.reason, now, cp],
+            )?;
+        }
+
+        let mut out = Vec::with_capacity(outcomes.len());
+        for (item, blob) in outcomes.iter().zip(staged) {
             let cp = item.ch as u32;
             let (path_str, from_str): (String, String) = tx
                 .query_row(
@@ -791,7 +890,10 @@ impl WorkspaceStore {
                 });
             }
             match (&item.outcome, blob) {
-                (llmfont_vec::SampleExtractionOutcome::Accepted(sample), Some((digest, byte_len, prov_json))) => {
+                (
+                    llmfont_vec::SampleExtractionOutcome::Accepted(sample),
+                    Some((digest, byte_len, prov_json)),
+                ) => {
                     tx.execute(
                         "INSERT INTO cache_entries (cache_key, object_hash, kind, byte_len, created_at)
                          VALUES (?1, ?2, 'canonical_glyph', ?3, ?4)
@@ -810,11 +912,22 @@ impl WorkspaceStore {
                              sample_score = COALESCE(?3, sample_score),
                              provenance_json = ?4, warnings_json = ?5, updated_at = ?6
                          WHERE codepoint = ?7",
-                        params![item.sample_key, digest, item.winning_score, prov_json, warn_json, now, cp],
+                        params![
+                            item.sample_key,
+                            digest,
+                            item.winning_score,
+                            prov_json,
+                            warn_json,
+                            now,
+                            cp
+                        ],
                     )?;
                     out.push((item.ch, Some(sample.glyph.clone())));
                 }
-                (llmfont_vec::SampleExtractionOutcome::FallbackToMissing { failures, .. }, None) => {
+                (
+                    llmfont_vec::SampleExtractionOutcome::FallbackToMissing { failures, .. },
+                    None,
+                ) => {
                     let reason = failures
                         .iter()
                         .map(|f| format!("{}: {}", f.source_id, f.reason))
@@ -833,6 +946,44 @@ impl WorkspaceStore {
                 _ => unreachable!("outcome/blob pairing matches"),
             }
         }
+
+        for (ch, extra) in reused_warning_updates {
+            if extra.is_empty() {
+                continue;
+            }
+            let cp = *ch as u32;
+            let existing_raw: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT warnings_json FROM glyph_checkpoints
+                     WHERE codepoint = ?1 AND path = 'sample' AND stage = 'accepted'",
+                    params![cp],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(existing_opt) = existing_raw else {
+                continue;
+            };
+            let mut merged: Vec<String> = existing_opt
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
+            let mut changed = false;
+            for msg in extra {
+                if !merged.iter().any(|m| m == msg) {
+                    merged.push(msg.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                let warn_json = serde_json::to_string(&merged)?;
+                tx.execute(
+                    "UPDATE glyph_checkpoints SET warnings_json = ?1, updated_at = ?2 WHERE codepoint = ?3",
+                    params![warn_json, now, cp],
+                )?;
+            }
+        }
+
         tx.commit()?;
         Ok(out)
     }
@@ -1086,50 +1237,10 @@ impl WorkspaceStore {
         reason: &str,
     ) -> CliResult<usize> {
         self.ensure_writable()?;
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        let root_cp = root as u32;
-        visited.insert(root_cp);
-        queue.push_back(root_cp);
-
-        while let Some(cur) = queue.pop_front() {
-            let mut stmt =
-                tx.prepare("SELECT dependent_cp FROM glyph_dependencies WHERE ref_cp = ?1")?;
-            let deps = stmt.query_map(params![cur], |r| r.get::<_, u32>(0))?;
-            for dep in deps {
-                let d = dep?;
-                if visited.insert(d) {
-                    queue.push_back(d);
-                }
-            }
-        }
-
-        let now = now_unix();
-        let mut affected = 0usize;
-        for cp in visited {
-            if cp == root_cp {
-                if let Some(p) = new_root_path {
-                    affected += tx.execute(
-                        "UPDATE glyph_checkpoints
-                         SET path = ?1, stage = 'pending', last_stable_stage = 'pending', in_progress = 0,
-                             cache_key = NULL, artifact_hash = NULL, warnings_json = NULL,
-                             error_message = ?2, updated_at = ?3
-                         WHERE codepoint = ?4",
-                        params![p.as_str(), reason, now, cp],
-                    )?;
-                    tx.execute("DELETE FROM glyph_dependencies WHERE dependent_cp = ?1", params![cp])?;
-                    continue;
-                }
-            }
-            affected += tx.execute(
-                "UPDATE glyph_checkpoints
-                 SET stage = 'pending', last_stable_stage = 'pending', in_progress = 0,
-                     cache_key = NULL, artifact_hash = NULL, error_message = ?1, updated_at = ?2
-                 WHERE codepoint = ?3",
-                params![reason, now, cp],
-            )?;
-        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = invalidate_subtree_tx(&tx, root, new_root_path, reason, now_unix())?;
         tx.commit()?;
         Ok(affected)
     }
@@ -1494,6 +1605,61 @@ impl WorkspaceStore {
             include_cp936_euro,
         })
     }
+}
+
+fn invalidate_subtree_tx(
+    tx: &rusqlite::Transaction<'_>,
+    root: char,
+    new_root_path: Option<GlyphPath>,
+    reason: &str,
+    now: i64,
+) -> CliResult<usize> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let root_cp = root as u32;
+    visited.insert(root_cp);
+    queue.push_back(root_cp);
+
+    while let Some(cur) = queue.pop_front() {
+        let mut stmt =
+            tx.prepare("SELECT dependent_cp FROM glyph_dependencies WHERE ref_cp = ?1")?;
+        let deps = stmt.query_map(params![cur], |r| r.get::<_, u32>(0))?;
+        for dep in deps {
+            let d = dep?;
+            if visited.insert(d) {
+                queue.push_back(d);
+            }
+        }
+    }
+
+    let mut affected = 0usize;
+    for cp in visited {
+        if cp == root_cp {
+            if let Some(p) = new_root_path {
+                affected += tx.execute(
+                    "UPDATE glyph_checkpoints
+                     SET path = ?1, stage = 'pending', last_stable_stage = 'pending', in_progress = 0,
+                         cache_key = NULL, artifact_hash = NULL, warnings_json = NULL,
+                         error_message = ?2, updated_at = ?3
+                     WHERE codepoint = ?4",
+                    params![p.as_str(), reason, now, cp],
+                )?;
+                tx.execute(
+                    "DELETE FROM glyph_dependencies WHERE dependent_cp = ?1",
+                    params![cp],
+                )?;
+                continue;
+            }
+        }
+        affected += tx.execute(
+            "UPDATE glyph_checkpoints
+             SET stage = 'pending', last_stable_stage = 'pending', in_progress = 0,
+                 cache_key = NULL, artifact_hash = NULL, error_message = ?1, updated_at = ?2
+             WHERE codepoint = ?3",
+            params![reason, now, cp],
+        )?;
+    }
+    Ok(affected)
 }
 
 fn ensure_han(ch: char, charset: &TargetCharset) -> CliResult<()> {

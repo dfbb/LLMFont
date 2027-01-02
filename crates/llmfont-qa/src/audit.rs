@@ -1,10 +1,9 @@
 use llmfont_core::{
     rasterize_contours, BBox, CanonicalGlyph, CubicContour, FillRule, GlyphProvenance, GrayBitmap,
-    RawOutline, CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM, CONTOUR_CLOSURE_TOL,
-    MIN_CONTOUR_AREA,
+    RawOutline, CANONICAL_ASCENDER, CANONICAL_DESCENDER, CANONICAL_UPEM, MIN_CONTOUR_AREA,
 };
 use llmfont_kage::{PlacementBox, StructuralSkeleton};
-use llmfont_pathops::{find_self_intersections, missing_extrema_count};
+use llmfont_pathops::audit_contour_geometry;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{QaError, QaResult};
@@ -378,13 +377,13 @@ fn audit_contours_impl(
     let contour_count = contours.len();
     let segment_count: usize = contours.iter().map(|c| c.segments.len()).sum();
 
-    let mut invalid_geometry = false;
-    let mut outer_contour_count = 0usize;
-    let mut hole_contour_count = 0usize;
-    let mut total_outer_area = 0.0f64;
+    let geom = audit_contour_geometry(contours, MIN_CONTOUR_AREA, EXTREMA_T_TOL);
+    let mut invalid_geometry = geom.has_invalid_geometry();
+    let outer_contour_count = geom.outer_contour_count;
+    let hole_contour_count = geom.hole_contour_count;
+    let total_outer_area = geom.total_outer_area;
 
-    if contours.is_empty() {
-        invalid_geometry = true;
+    if geom.is_empty {
         defects.push(GlyphDefect::new(
             DefectKind::EmptyOutline,
             DefectSeverity::Critical,
@@ -392,62 +391,60 @@ fn audit_contours_impl(
             None,
         ));
     }
-
-    for (idx, contour) in contours.iter().enumerate() {
-        if contour.is_empty() {
-            invalid_geometry = true;
-            defects.push(GlyphDefect::new(
-                DefectKind::InvalidGeometry,
-                DefectSeverity::Critical,
-                format!("contour {idx} has zero segments"),
-                None,
-            ));
-            continue;
-        }
-        if !contour.is_finite() {
-            invalid_geometry = true;
-            defects.push(GlyphDefect::new(
-                DefectKind::InvalidGeometry,
-                DefectSeverity::Critical,
-                format!("contour {idx} contains non-finite coordinates"),
-                None,
-            ));
-            continue;
-        }
-        if !contour.is_closed(CONTOUR_CLOSURE_TOL) {
-            invalid_geometry = true;
-            defects.push(GlyphDefect::new(
-                DefectKind::InvalidGeometry,
-                DefectSeverity::Critical,
-                format!("contour {idx} is not closed within {CONTOUR_CLOSURE_TOL} UPM"),
-                None,
-            ));
-        }
-        let area = contour.signed_area();
-        if !area.is_finite() || area.abs() <= MIN_CONTOUR_AREA {
-            invalid_geometry = true;
-            defects.push(GlyphDefect::new(
-                DefectKind::InvalidGeometry,
-                DefectSeverity::Critical,
-                format!("contour {idx} is degenerate (area={area:.4})"),
-                None,
-            ));
-        } else if area < 0.0 {
-            outer_contour_count += 1;
-            total_outer_area += area.abs();
-        } else {
-            hole_contour_count += 1;
-        }
+    for &idx in &geom.empty_contours {
+        defects.push(GlyphDefect::new(
+            DefectKind::InvalidGeometry,
+            DefectSeverity::Critical,
+            format!("contour {idx} has zero segments"),
+            None,
+        ));
+    }
+    for &idx in &geom.non_finite_contours {
+        defects.push(GlyphDefect::new(
+            DefectKind::InvalidGeometry,
+            DefectSeverity::Critical,
+            format!("contour {idx} contains non-finite coordinates"),
+            None,
+        ));
+    }
+    for &idx in &geom.unclosed_contours {
+        defects.push(GlyphDefect::new(
+            DefectKind::InvalidGeometry,
+            DefectSeverity::Critical,
+            format!(
+                "contour {idx} is not closed within {} UPM",
+                llmfont_core::CONTOUR_CLOSURE_TOL
+            ),
+            None,
+        ));
+    }
+    for &(idx, area) in &geom.degenerate_contours {
+        defects.push(GlyphDefect::new(
+            DefectKind::InvalidGeometry,
+            DefectSeverity::Critical,
+            format!("contour {idx} is degenerate (area={area:.4})"),
+            None,
+        ));
+    }
+    if let Some(reason) = &geom.winding_error {
+        defects.push(GlyphDefect::new(
+            DefectKind::InvalidGeometry,
+            DefectSeverity::Critical,
+            reason.clone(),
+            None,
+        ));
+    }
+    if let Some(reason) = &geom.intersection_error {
+        defects.push(GlyphDefect::new(
+            DefectKind::SelfIntersection,
+            DefectSeverity::Critical,
+            reason.clone(),
+            None,
+        ));
     }
 
-    let intersections = if !contours.is_empty() && contours.iter().all(|c| c.is_finite()) {
-        find_self_intersections(contours)
-    } else {
-        Vec::new()
-    };
-    let self_intersection_count = intersections.len();
+    let self_intersection_count = geom.self_intersection_count;
     if self_intersection_count > 0 {
-        invalid_geometry = true;
         defects.push(GlyphDefect::new(
             DefectKind::SelfIntersection,
             DefectSeverity::Error,
@@ -456,11 +453,7 @@ fn audit_contours_impl(
         ));
     }
 
-    let missing_extrema = if !contours.is_empty() && contours.iter().all(|c| c.is_finite()) {
-        missing_extrema_count(contours, EXTREMA_T_TOL)
-    } else {
-        0
-    };
+    let missing_extrema = geom.missing_extrema_count;
     if missing_extrema > 0 {
         let severity = if config.fail_on_missing_extrema {
             DefectSeverity::Error
@@ -475,10 +468,7 @@ fn audit_contours_impl(
         ));
     }
 
-    let bbox = contours
-        .iter()
-        .filter_map(CubicContour::bbox)
-        .reduce(BBox::union);
+    let bbox = geom.bbox;
     let aspect_ratio = bbox.and_then(|b| {
         if b.height() > 1e-6 {
             Some(b.width() / b.height())

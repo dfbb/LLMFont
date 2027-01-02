@@ -1,27 +1,20 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use common::create_staged_noto_dir;
 use llmfont_cli::{
     run_compile, run_prepare, AssetRecord, CompileArgs, GlyphPath, GlyphStage, GlyphStandardArg,
-    NotoPinManifest, NotoPinPackage, PrepareArgs, StylePairingArg, WorkspaceOverrides,
-    WorkspaceSession, EXTENDED_VAE_ASSET_PREFIX,
+    PrepareArgs, StylePairingArg, WorkspaceOverrides, WorkspaceSession, EXTENDED_VAE_ASSET_PREFIX,
 };
-use llmfont_core::{
-    CanonicalGlyph, CubicContour, CubicSegment, GlyphProvenance, Point, ReadOnlyFont,
-    TargetCharset,
-};
+use llmfont_core::{CanonicalGlyph, GlyphProvenance, ReadOnlyFont, TargetCharset};
 use llmfont_gen::{PROMOTION_CANDIDATE, PROMOTION_PROMOTED, PROMOTION_STATUS_KEY};
 use llmfont_kage::GlyphStandard;
 use llmfont_mlx::{write_safetensors_atomic, DType, SafetensorsTensorWrite};
-use llmfont_ttf::{compile_ttf_subset, CompileOptions, NotoFontSlot};
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_llmfont")
@@ -33,89 +26,11 @@ fn rect_glyph(
     prov: GlyphProvenance,
     adv: f64,
 ) -> CanonicalGlyph {
-    if charset.is_space(ch) {
-        return CanonicalGlyph::try_new_for_charset(ch, Vec::new(), adv, prov, charset).unwrap();
-    }
-    let segs = vec![
-        CubicSegment::from_line(Point::new(100.0, 50.0), Point::new(100.0, 650.0)),
-        CubicSegment::from_line(Point::new(100.0, 650.0), Point::new(400.0, 650.0)),
-        CubicSegment::from_line(Point::new(400.0, 650.0), Point::new(400.0, 50.0)),
-        CubicSegment::from_line(Point::new(400.0, 50.0), Point::new(100.0, 50.0)),
-    ];
-    CanonicalGlyph::try_new_for_charset(ch, vec![CubicContour::new(segs)], adv, prov, charset)
-        .unwrap()
-}
-
-fn build_synthetic_ttf(chars: &[char], charset: &TargetCharset) -> Vec<u8> {
-    let glyphs: Vec<CanonicalGlyph> = chars
-        .iter()
-        .map(|&ch| {
-            let adv = if ch.is_ascii() { 500.0 } else { 1000.0 };
-            rect_glyph(ch, charset, GlyphProvenance::NotoFallback, adv)
-        })
-        .collect();
-    let opts = CompileOptions {
-        include_legacy_pua_aliases: false,
-        verify_readback: false,
-        ..CompileOptions::default()
-    };
-    compile_ttf_subset(&glyphs, charset, &opts).unwrap().bytes
+    common::rect_glyph_bounds(ch, charset, prov, adv, 100.0, 50.0, 400.0, 650.0)
 }
 
 fn stage_noto_dir(dir: &Path, charset: &TargetCharset) {
-    fs::create_dir_all(dir).unwrap();
-    let mut cjk = Vec::new();
-    let mut latin = Vec::new();
-    let mut symbols = Vec::new();
-    for &ch in charset.fallback_chars() {
-        let cp = ch as u32;
-        if cp <= 0x04FF || ch == ' ' {
-            latin.push(ch);
-        } else if (0x2460..=0x25FF).contains(&cp) || ch == '\u{20AC}' {
-            symbols.push(ch);
-        } else {
-            cjk.push(ch);
-        }
-    }
-    let specs = [
-        (NotoFontSlot::SerifSc, "NotoSerifSC-Regular.ttf", &cjk),
-        (NotoFontSlot::SansSc, "NotoSansSC-Regular.ttf", &cjk),
-        (NotoFontSlot::Serif, "NotoSerif-Regular.ttf", &latin),
-        (NotoFontSlot::Sans, "NotoSans-Regular.ttf", &latin),
-        (NotoFontSlot::Symbols, "NotoSansSymbols-Regular.ttf", &symbols),
-    ];
-    fs::write(dir.join("OFL.txt"), b"SIL Open Font License 1.1\n").unwrap();
-    let mut packages = BTreeMap::new();
-    for (slot, filename, chars) in specs {
-        let bytes = build_synthetic_ttf(chars, charset);
-        fs::write(dir.join(filename), &bytes).unwrap();
-        packages.insert(
-            slot.manifest_key().to_string(),
-            NotoPinPackage {
-                version: "2.004".into(),
-                license: "OFL-1.1".into(),
-                sha256: sha256_hex(&bytes),
-                url: None,
-                ofl_notice: Some("OFL.txt".into()),
-            },
-        );
-    }
-    let manifest = NotoPinManifest {
-        slots: llmfont_ttf::NotoPinManifest {
-            serif_sc: Some("NotoSerifSC-Regular.ttf".into()),
-            sans_sc: Some("NotoSansSC-Regular.ttf".into()),
-            serif: Some("NotoSerif-Regular.ttf".into()),
-            sans: Some("NotoSans-Regular.ttf".into()),
-            symbols: Some("NotoSansSymbols-Regular.ttf".into()),
-            math: None,
-        },
-        packages,
-    };
-    fs::write(
-        dir.join("noto-manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    let _ = create_staged_noto_dir(dir, charset, None, false);
 }
 
 fn build_gw_dump(path: &Path, charset: &TargetCharset) {

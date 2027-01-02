@@ -202,6 +202,7 @@ fn resampling_directive_rotates_styles_and_reinforces_kage_kangxi_content_slots(
         glyph: rect_glyph(style_chars[i], 200.0, 100.0, 800.0, 700.0),
         score: 1.0 - 0.1 * i as f64,
         rank: i,
+        artifact_hash: None,
     });
     let base_outline = rect_glyph('口', 200.0, 100.0, 800.0, 700.0).to_raw_outline();
     let content = ContentReferenceSet {

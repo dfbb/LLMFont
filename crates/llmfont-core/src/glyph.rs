@@ -608,7 +608,7 @@ impl CanonicalGlyph {
             }
         }
 
-        validate_contour_winding(&self.contours)
+        crate::topology::nesting_winding_ok(&self.contours).map_err(CoreError::InvalidGlyph)
     }
 
     pub fn codepoint(&self) -> char {
@@ -697,85 +697,4 @@ impl From<CanonicalGlyph> for CanonicalGlyphWire {
             provenance: g.provenance,
         }
     }
-}
-
-fn validate_contour_winding(contours: &[CubicContour]) -> CoreResult<()> {
-    let polylines: Vec<Vec<Point>> = contours.iter().map(|c| c.flatten(0.25)).collect();
-    let bboxes: Vec<Option<BBox>> = contours.iter().map(CubicContour::bbox).collect();
-
-    for i in 0..contours.len() {
-        let sample = sample_point(&polylines[i]).ok_or_else(|| {
-            CoreError::InvalidGlyph(format!("contour {i} has no sampleable segment"))
-        })?;
-        let mut depth = 0usize;
-        for j in 0..contours.len() {
-            if i == j {
-                continue;
-            }
-            if let Some(bb) = bboxes[j] {
-                if sample.x < bb.min_x
-                    || sample.x > bb.max_x
-                    || sample.y < bb.min_y
-                    || sample.y > bb.max_y
-                {
-                    continue;
-                }
-            }
-            if point_in_polygon_even_odd(sample, &polylines[j]) {
-                depth += 1;
-            }
-        }
-        let expected = if depth.is_multiple_of(2) {
-            Winding::Clockwise
-        } else {
-            Winding::CounterClockwise
-        };
-        let actual = contours[i]
-            .winding()
-            .ok_or_else(|| CoreError::InvalidGlyph(format!("contour {i} has zero winding")))?;
-        if actual != expected {
-            return Err(CoreError::InvalidGlyph(format!(
-                "contour {i} has wrong winding at nesting depth {depth}: expected {expected:?}, got {actual:?}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn sample_point(poly: &[Point]) -> Option<Point> {
-    if poly.len() < 2 {
-        return None;
-    }
-    let mut best = None;
-    let mut best_len_sq = -1.0;
-    for w in poly.windows(2) {
-        let dx = w[1].x - w[0].x;
-        let dy = w[1].y - w[0].y;
-        let len_sq = dx * dx + dy * dy;
-        if len_sq > best_len_sq {
-            best_len_sq = len_sq;
-            best = Some(Point::new(0.5 * (w[0].x + w[1].x), 0.5 * (w[0].y + w[1].y)));
-        }
-    }
-    best
-}
-
-fn point_in_polygon_even_odd(p: Point, poly: &[Point]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    if n < 2 {
-        return false;
-    }
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        if (a.y <= p.y && b.y > p.y) || (b.y <= p.y && a.y > p.y) {
-            let t = (p.y - a.y) / (b.y - a.y);
-            let x_cross = a.x + t * (b.x - a.x);
-            if x_cross > p.x {
-                inside = !inside;
-            }
-        }
-    }
-    inside
 }

@@ -5,11 +5,12 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use llmfont_core::{CanonicalGlyph, KangxiSvgIndex, RawOutline, ReadOnlyFont};
+use llmfont_core::{CanonicalGlyph, GlyphProvenance, KangxiSvgIndex, RawOutline, ReadOnlyFont};
 use llmfont_kage::{
     codepoint_to_glyph_name, render_kage, skeleton_similarity, ExpansionLimits, GlyphStandard,
     GlyphWikiIndex, KageStyle, StructuralSkeleton,
 };
+use llmfont_pathops::{cleanup_outline, CleanupConfig, MetricsPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GenError, GenResult};
@@ -23,6 +24,28 @@ pub struct StyleReferenceCandidate {
     pub codepoint: char,
     pub glyph: CanonicalGlyph,
     pub skeleton: StructuralSkeleton,
+    /// Optional content/artifact hash (e.g. SQLite sample hash) carried through retrieval for cache keys.
+    pub artifact_hash: Option<String>,
+}
+
+impl StyleReferenceCandidate {
+    pub fn new(codepoint: char, glyph: CanonicalGlyph, skeleton: StructuralSkeleton) -> Self {
+        Self {
+            codepoint,
+            glyph,
+            skeleton,
+            artifact_hash: None,
+        }
+    }
+
+    pub fn with_artifact_hash(mut self, hash: impl Into<String>) -> Self {
+        self.artifact_hash = Some(hash.into());
+        self
+    }
+
+    pub fn source_id(&self) -> Option<&str> {
+        sample_source_id(&self.glyph)
+    }
 }
 
 /// One deterministically retrieved **Style Reference**.
@@ -32,6 +55,21 @@ pub struct SelectedStyleReference {
     pub glyph: CanonicalGlyph,
     pub score: f64,
     pub rank: usize,
+    /// Optional content/artifact hash propagated from [`StyleReferenceCandidate::artifact_hash`].
+    pub artifact_hash: Option<String>,
+}
+
+impl SelectedStyleReference {
+    pub fn source_id(&self) -> Option<&str> {
+        sample_source_id(&self.glyph)
+    }
+}
+
+fn sample_source_id(glyph: &CanonicalGlyph) -> Option<&str> {
+    match glyph.provenance() {
+        GlyphProvenance::SampleGlyph { source_id, .. } => Some(source_id.as_str()),
+        _ => None,
+    }
 }
 
 /// Deterministically retrieve 4 **Style References** for a **Missing Glyph** ranked by
@@ -46,12 +84,12 @@ pub fn retrieve_style_references(
     target_codepoint: char,
     candidates: &[StyleReferenceCandidate],
 ) -> GenResult<[SelectedStyleReference; NUM_REFERENCES]> {
-    let mut scored: Vec<(f64, char, &CanonicalGlyph)> = candidates
+    let mut scored: Vec<(f64, char, &CanonicalGlyph, Option<&str>)> = candidates
         .iter()
         .filter(|c| c.codepoint != target_codepoint)
         .map(|c| {
             let score = skeleton_similarity(target_skeleton, &c.skeleton);
-            (score, c.codepoint, &c.glyph)
+            (score, c.codepoint, &c.glyph, c.artifact_hash.as_deref())
         })
         .collect();
 
@@ -69,12 +107,15 @@ pub fn retrieve_style_references(
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut out = Vec::with_capacity(NUM_REFERENCES);
-    for (rank, (score, codepoint, glyph)) in scored.into_iter().take(NUM_REFERENCES).enumerate() {
+    for (rank, (score, codepoint, glyph, artifact_hash)) in
+        scored.into_iter().take(NUM_REFERENCES).enumerate()
+    {
         out.push(SelectedStyleReference {
             codepoint,
             glyph: glyph.clone(),
             score,
             rank,
+            artifact_hash: artifact_hash.map(str::to_string),
         });
     }
     Ok(out.try_into().expect("exactly NUM_REFERENCES elements"))
@@ -165,6 +206,23 @@ impl ContentReferenceSet {
                 format!("content:{}", s.actual_source)
             }
         })
+    }
+
+    /// Clean each raw **Content Reference** outline into a `CanonicalGlyph` suitable for
+    /// **Quality Gate** or **Contact Sheet** rendering (`NotoFallback`, `HanCentered1000`).
+    pub fn cleaned_glyphs(&self, cleanup_config: &CleanupConfig) -> Vec<CanonicalGlyph> {
+        self.slots
+            .iter()
+            .filter_map(|s| {
+                cleanup_outline(
+                    &s.outline,
+                    GlyphProvenance::NotoFallback,
+                    MetricsPolicy::HanCentered1000,
+                    cleanup_config,
+                )
+                .ok()
+            })
+            .collect()
     }
 }
 

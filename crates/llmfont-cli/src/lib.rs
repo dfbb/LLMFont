@@ -11,6 +11,7 @@ pub mod finetune;
 mod lock;
 pub mod session;
 pub mod store;
+pub mod synth_launch;
 
 pub use assets::{
     prepare_glyphwiki_index, prepare_model_assets, prepare_noto_bundle,
@@ -49,9 +50,13 @@ pub use coretext_smoke::{verify_coretext_smoke, CoreTextSmokeReport};
 pub use error::{CliError, CliResult, ExitCode};
 pub use finetune::{run_finetune_vae, FinetuneVaeReport};
 pub use llmfont_qa::AstraPurpose;
-pub use session::{SamplePrepAction, WorkspaceSession};
+pub use session::{SamplePrepAction, Stage1FinalizeReport, WorkspaceSession};
 pub use store::{
-    AssetRecord, AstraAuditRecord, AstraAuditStatus, AstraBudgetSnapshot, GlyphCheckpoint,
-    GlyphPath, GlyphStage, RecoveryStats, StageCounts, StatusSnapshot, WorkspaceConfig,
-    WorkspaceOverrides,
+    AssetRecord, AstraAuditRecord, AstraAuditStatus, AstraBudgetSnapshot, FailedSampleCommit,
+    GlyphCheckpoint, GlyphPath, GlyphStage, RecoveryStats, SampleOutcomeCommit, StageCounts,
+    StatusSnapshot, WorkspaceConfig, WorkspaceOverrides,
+};
+pub use synth_launch::{
+    load_synthesizer, resolve_synthesizer_target, ResolvedSynthesizerTarget,
+    SynthesizerLaunchRequest,
 };
